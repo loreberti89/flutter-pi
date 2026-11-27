@@ -471,6 +471,23 @@ static int apply_playback_state(struct gstplayer *player) {
         gst_element_state_get_name(pending_state)
     );
 
+    // A shared-base-time (re)start (playAt, sync loop) of a pipeline that is PLAYING goes to PAUSED *before* its
+    // flushing seek, like a freshly prerolled pipeline. A flushing seek while PLAYING makes the sinks lose their
+    // state, and the PAUSED -> PLAYING requested on top of that by apply_shared_base_time left the pipeline stuck
+    // in ASYNC (never back to PLAYING, position frozen at the seek target).
+    if (player->has_desired_base_time && desired_state == GST_STATE_PLAYING &&
+        (current_state == GST_STATE_PLAYING || pending_state == GST_STATE_PLAYING)) {
+        GstStateChangeReturn pause_ret = gst_element_set_state(player->pipeline, GST_STATE_PAUSED);
+        GST_PLOG(player, "SYNC", "Re-arming base time: pausing before the seek, gst_element_set_state(PAUSED) returned %s",
+            gst_state_change_return_name(pause_ret));
+        if (pause_ret == GST_STATE_CHANGE_FAILURE) {
+            GST_PLOG_ERR(player, "SYNC", "Setting pipeline to PAUSED before applying base time failed!");
+            player->has_desired_base_time = false;
+            return EIO;
+        }
+        gst_element_get_state(player->pipeline, &current_state, &pending_state, 0);
+    }
+
     if (player->current_playback_rate != desired_rate || player->has_desired_position) {
         gboolean instant_rate_ok = FALSE;
 

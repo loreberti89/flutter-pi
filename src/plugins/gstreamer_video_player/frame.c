@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include <unistd.h>
+#include <pthread.h>
 
 #include <drm_fourcc.h>
 #include <gbm.h>
@@ -366,6 +367,55 @@ DEFINE_LOCK_OPS(frame_interface, context_lock)
 
 DEFINE_REF_OPS(frame_interface, n_refs)
 
+static pthread_mutex_t gbm_dmabuf_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int copy_bytes_to_gbm_dmabuf(struct gbm_device *gbm_device, const void *data, size_t size) {
+    struct gbm_bo *bo;
+    uint32_t stride;
+    void *map, *map_data;
+    int fd = -1;
+
+    if (size == 0) {
+        return -1;
+    }
+
+    // Create a square texture large enough to fit our bytes instead of one with only one huge row,
+    // because some drivers have limitations on the row length. (Intel)
+    uint32_t dim = (uint32_t) ceil(sqrt(size));
+
+    pthread_mutex_lock(&gbm_dmabuf_lock);
+
+    bo = gbm_bo_create(gbm_device, dim, dim, GBM_FORMAT_R8, GBM_BO_USE_LINEAR);
+    if (bo == NULL) {
+        LOG_ERROR("Couldn't create GBM BO to copy video frame into.\n");
+        goto unlock;
+    }
+
+    map_data = NULL;
+    map = gbm_bo_map(bo, 0, 0, dim, dim, GBM_BO_TRANSFER_WRITE, &stride, &map_data);
+    if (map == NULL) {
+        LOG_ERROR("Couldn't mmap GBM BO to copy video frame into it.\n");
+        goto destroy_bo;
+    }
+
+    memcpy(map, data, size);
+
+    gbm_bo_unmap(bo, map_data);
+
+    fd = gbm_bo_get_fd(bo);
+    if (fd < 0) {
+        LOG_ERROR("Couldn't filedescriptor of video frame GBM BO.\n");
+        fd = -1;
+    }
+
+destroy_bo:
+    gbm_bo_destroy(bo);
+
+unlock:
+    pthread_mutex_unlock(&gbm_dmabuf_lock);
+    return fd;
+}
+
 /**
  * @brief Create a dmabuf fd from the given GstBuffer.
  *
@@ -373,11 +423,8 @@ DEFINE_REF_OPS(frame_interface, n_refs)
  *
  */
 UNUSED int dup_gst_buffer_range_as_dmabuf(struct gbm_device *gbm_device, GstBuffer *buffer, unsigned int memory_index, int n_memories) {
-    struct gbm_bo *bo;
     GstMapInfo map_info;
-    uint32_t stride;
     gboolean gst_ok;
-    void *map, *map_data;
     int fd;
 
     gst_ok = gst_buffer_map_range(buffer, memory_index, n_memories, &map_info, GST_MAP_READ);
@@ -386,54 +433,9 @@ UNUSED int dup_gst_buffer_range_as_dmabuf(struct gbm_device *gbm_device, GstBuff
         return -1;
     }
 
-// Create a square texture large enough to fit our bytes instead of one with only one huge row,
-    // because some drivers have limitations on the row length. (Intel)
-    uint32_t dim = (uint32_t) ceil(sqrt(map_info.size));
-    /* LOG_ERROR(
-    "GBM BO: map_size=%zu dim=%u device=%p\n",
-    map_info.size,
-    dim,
-    (void *)gbm_device
-    ); */
-    bo = gbm_bo_create(gbm_device, dim, dim, GBM_FORMAT_R8, GBM_BO_USE_LINEAR);
-    
-    /* LOG_ERROR(
-    "GBM BO result: bo=%p\n",
-    (void *)bo
-    ); */
-    if (bo == NULL) {
-        LOG_ERROR("Couldn't create GBM BO to copy video frame into.\n");
-        goto fail_unmap_buffer;
-    }
-
-    map_data = NULL;
-    map = gbm_bo_map(bo, 0, 0, dim, dim, GBM_BO_TRANSFER_WRITE, &stride, &map_data);
-    if (map == NULL) {
-        LOG_ERROR("Couldn't mmap GBM BO to copy video frame into it.\n");
-        goto fail_destroy_bo;
-    }
-
-    memcpy(map, map_info.data, map_info.size);
-
-    gbm_bo_unmap(bo, map_data);
-
-    fd = gbm_bo_get_fd(bo);
-    if (fd < 0) {
-        LOG_ERROR("Couldn't filedescriptor of video frame GBM BO.\n");
-        goto fail_destroy_bo;
-    }
-
-    /// TODO: Should we dup the fd before we destroy the bo?
-    gbm_bo_destroy(bo);
+    fd = copy_bytes_to_gbm_dmabuf(gbm_device, map_info.data, map_info.size);
     gst_buffer_unmap(buffer, &map_info);
     return fd;
-
-fail_destroy_bo:
-    gbm_bo_destroy(bo);
-
-fail_unmap_buffer:
-    gst_buffer_unmap(buffer, &map_info);
-    return -1;
 }
 
 /**
@@ -443,11 +445,8 @@ fail_unmap_buffer:
  *
  */
 UNUSED int dup_gst_memory_as_dmabuf(struct gbm_device *gbm_device, GstMemory *memory) {
-    struct gbm_bo *bo;
     GstMapInfo map_info;
-    uint32_t stride;
     gboolean gst_ok;
-    void *map, *map_data;
     int fd;
 
     gst_ok = gst_memory_map(memory, &map_info, GST_MAP_READ);
@@ -456,54 +455,9 @@ UNUSED int dup_gst_memory_as_dmabuf(struct gbm_device *gbm_device, GstMemory *me
         return -1;
     }
 
-// Create a square texture large enough to fit our bytes instead of one with only one huge row,
-    // because some drivers have limitations on the row length. (Intel)
-    uint32_t dim = (uint32_t) ceil(sqrt(map_info.size));
-
-    /* LOG_ERROR(
-    "GBM BO: map_size=%zu dim=%u device=%p\n",
-    map_info.size,
-    dim,
-    (void *)gbm_device
-    ); */
-    bo = gbm_bo_create(gbm_device, dim, dim, GBM_FORMAT_R8, GBM_BO_USE_LINEAR);
-    /* LOG_ERROR(
-    "GBM BO result: bo=%p\n",
-    (void *)bo
-    ); */
-    if (bo == NULL) {
-        LOG_ERROR("Couldn't create GBM BO to copy video frame into.\n");
-        goto fail_unmap_buffer;
-    }
-
-    map_data = NULL;
-    map = gbm_bo_map(bo, 0, 0, dim, dim, GBM_BO_TRANSFER_WRITE, &stride, &map_data);
-    if (map == NULL) {
-        LOG_ERROR("Couldn't mmap GBM BO to copy video frame into it.\n");
-        goto fail_destroy_bo;
-    }
-
-    memcpy(map, map_info.data, map_info.size);
-
-    gbm_bo_unmap(bo, map_data);
-
-    fd = gbm_bo_get_fd(bo);
-    if (fd < 0) {
-        LOG_ERROR("Couldn't filedescriptor of video frame GBM BO.\n");
-        goto fail_destroy_bo;
-    }
-
-    /// TODO: Should we dup the fd before we destroy the bo?
-    gbm_bo_destroy(bo);
+    fd = copy_bytes_to_gbm_dmabuf(gbm_device, map_info.data, map_info.size);
     gst_memory_unmap(memory, &map_info);
     return fd;
-
-fail_destroy_bo:
-    gbm_bo_destroy(bo);
-
-fail_unmap_buffer:
-    gst_memory_unmap(memory, &map_info);
-    return -1;
 }
 
 struct plane_info {
@@ -728,8 +682,8 @@ get_plane_infos(GstBuffer *buffer, const GstVideoInfo *info, struct gbm_device *
         continue;
 
 fail_close_fds:
-        for (int j = i - 1; j > 0; j--) {
-            close(plane_infos[i].fd);
+        for (int j = i - 1; j >= 0; j--) {
+            close(plane_infos[j].fd);
         }
         return ok;
     }

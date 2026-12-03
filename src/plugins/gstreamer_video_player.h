@@ -2,6 +2,7 @@
 #define _FLUTTERPI_INCLUDE_PLUGINS_OMXPLAYER_VIDEO_PLUGIN_H
 
 #include "util/collection.h"
+#include "util/geometry.h"
 #include "util/lock_ops.h"
 #include "util/refcounting.h"
 
@@ -213,6 +214,37 @@ struct notifier *gstplayer_get_error_notifier(struct gstplayer *player);
 ///
 /// Gets notified when playback reaches the end of the video and looping is false.
 struct notifier *gstplayer_get_eos_notifier(struct gstplayer *player);
+
+/// @brief Shows the video directly on a KMS plane below the flutter view ("plane mode"), instead of in a texture.
+///
+/// Flutter has to leave the video area transparent. Only works on KMS displays, returns ENOTSUP otherwise.
+/// If the plane can't be used later on (see @ref gstplayer_get_plane_fallback_notifier), the player falls back
+/// to the texture.
+int gstplayer_set_plane_mode(struct gstplayer *player, bool enabled);
+
+/// @brief Sets where the video is shown in plane mode.
+///
+/// @param rect The video area in physical pixels of the flutter view.
+/// @param crop The visible part of the video, as fractions of its size (0..1).
+void gstplayer_set_plane_geometry(struct gstplayer *player, bool visible, struct aa_rect rect, struct aa_rect crop);
+
+/// @brief Notified (on an internal gstreamer thread) when plane mode stopped working and the
+/// player went back to the texture.
+struct notifier *gstplayer_get_plane_fallback_notifier(struct gstplayer *player);
+
+struct window_video_frame;
+struct plane_importer;
+struct _GstSample;
+
+struct plane_importer *plane_importer_new(int drm_fd);
+
+DECLARE_REF_OPS(plane_importer)
+
+/// @brief Imports a decoded sample as a DRM framebuffer for a video layer.
+///
+/// Returns 0 on success, EAGAIN if the frame should just be skipped, or an error if the
+/// format can't be shown on a plane.
+int plane_importer_import(struct plane_importer *importer, struct _GstSample *sample, struct window_video_frame *frame_out);
 
 struct video_frame;
 struct gl_renderer;

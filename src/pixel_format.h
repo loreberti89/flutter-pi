@@ -63,17 +63,21 @@ enum pixfmt {
     PIXFMT_BGRX8888,
     PIXFMT_RGBA8888,
     PIXFMT_RGBX8888,
-    PIXFMT_MAX = PIXFMT_RGBX8888,
+    // YUV formats. These can't be rendered to, they're only used for scanning out
+    // decoded video frames directly on a KMS plane.
+    PIXFMT_NV12,
+    PIXFMT_YUV420,
+    PIXFMT_MAX = PIXFMT_YUV420,
     PIXFMT_COUNT = PIXFMT_MAX + 1
 };
 
 // Just a pedantic check so we don't update the pixfmt enum without changing PIXFMT_MAX
-COMPILE_ASSERT(PIXFMT_MAX == PIXFMT_RGBX8888);
+COMPILE_ASSERT(PIXFMT_MAX == PIXFMT_YUV420);
 
 // Vulkan doesn't support that many sRGB formats actually.
 // There's two more (one packed and one non-packed) that aren't listed here.
 /// TODO: We could support other formats as well though with manual colorspace conversions.
-#define PIXFMT_LIST(V)                           \
+#define PIXFMT_RENDER_LIST(V)                    \
     V("RGB 5:6:5",                               \
       "RGB565",                                  \
       PIXFMT_RGB565,                             \
@@ -262,10 +266,57 @@ COMPILE_ASSERT(PIXFMT_MAX == PIXFMT_RGBX8888);
       /*GBM fourcc*/ GBM_FORMAT_RGBX8888,        \
       /*DRM fourcc*/ DRM_FORMAT_RGBX8888)
 
+// Scanout-only YUV formats (see @ref pixfmt_is_yuv). bpp is the average over all planes.
+#define PIXFMT_YUV_LIST(V)                       \
+    V("YUV 4:2:0, 2 planes",                     \
+      "NV12",                                    \
+      PIXFMT_NV12,                               \
+      /*bpp*/ 12,                                \
+      /*bit_depth*/ 8,                           \
+      /*opaque*/ true,                           \
+      /*Vulkan format*/ VK_FORMAT_UNDEFINED,     \
+      /*R*/ 0,                                   \
+      0,                                         \
+      /*G*/ 0,                                   \
+      0,                                         \
+      /*B*/ 0,                                   \
+      0,                                         \
+      /*A*/ 0,                                   \
+      0,                                         \
+      /*GBM fourcc*/ GBM_FORMAT_NV12,            \
+      /*DRM fourcc*/ DRM_FORMAT_NV12)            \
+    V("YUV 4:2:0, 3 planes",                     \
+      "YUV420",                                  \
+      PIXFMT_YUV420,                             \
+      /*bpp*/ 12,                                \
+      /*bit_depth*/ 8,                           \
+      /*opaque*/ true,                           \
+      /*Vulkan format*/ VK_FORMAT_UNDEFINED,     \
+      /*R*/ 0,                                   \
+      0,                                         \
+      /*G*/ 0,                                   \
+      0,                                         \
+      /*B*/ 0,                                   \
+      0,                                         \
+      /*A*/ 0,                                   \
+      0,                                         \
+      /*GBM fourcc*/ GBM_FORMAT_YUV420,          \
+      /*DRM fourcc*/ DRM_FORMAT_YUV420)
+
+#define PIXFMT_LIST(V) PIXFMT_RENDER_LIST(V) PIXFMT_YUV_LIST(V)
+
 // make sure the macro list we defined has as many elements as the pixfmt enum.
 #define __COUNT(...) +1
 COMPILE_ASSERT(0 PIXFMT_LIST(__COUNT) == PIXFMT_MAX + 1);
 #undef __COUNT
+
+/**
+ * @brief True for the scanout-only YUV formats, which can't be used as render
+ * (EGL / Vulkan / fbdev) formats.
+ */
+static inline bool pixfmt_is_yuv(enum pixfmt format) {
+    return format == PIXFMT_NV12 || format == PIXFMT_YUV420;
+}
 
 static inline enum pixfmt pixfmt_opaque(enum pixfmt format) {
     if (format == PIXFMT_ARGB8888) {

@@ -203,6 +203,11 @@ void compositor_get_view_geometry(struct compositor *compositor, struct view_geo
     *view_geometry_out = window_get_view_geometry(compositor->main_window);
 }
 
+struct window *compositor_get_main_window(struct compositor *compositor) {
+    ASSERT_NOT_NULL(compositor);
+    return compositor->main_window;
+}
+
 ATTR_PURE double compositor_get_refresh_rate(struct compositor *compositor) {
     return window_get_refresh_rate(compositor->main_window);
 }

@@ -159,4 +159,76 @@ int window_set_cursor(
     // clang-format on
 );
 
+/**
+ * Video layers: decoded video frames scanned out directly on a KMS plane *below* the flutter layers,
+ * without rendering them with the GPU. Flutter has to leave the video area transparent.
+ *
+ * New video frames are presented together with the last flutter composition, so flutter doesn't need to
+ * render a new frame for every video frame. A video frame is committed by a presenter thread, never on the
+ * caller's thread, and if frames arrive faster than the display can show them, only the newest one is kept.
+ *
+ * If a video layer can't be presented (no fitting plane, unsupported format or scaling, rotated display),
+ * it's marked as failed, the failed callback is called (with the window locked, so it must not call into
+ * the window) and the layer isn't presented anymore. The caller should then show the video some other way.
+ */
+struct window_video_layer;
+
+/**
+ * @brief A decoded video frame, as a DRM framebuffer.
+ *
+ * @ref release is called once the framebuffer is not used anymore, i.e. after it was replaced on screen.
+ * It can be called on any thread, possibly with the drmdev locked, so it should only remove the framebuffer
+ * directly (drmModeRmFB) and release the frame, not call into the drmdev.
+ */
+struct window_video_frame {
+    uint32_t drm_fb_id;
+    enum pixfmt format;
+    bool has_modifier;
+    uint64_t modifier;
+
+    /// The visible part of the framebuffer, in pixels.
+    int32_t src_x, src_y, src_w, src_h;
+
+    void (*release)(void *userdata);
+    void *userdata;
+};
+
+typedef void (*window_video_layer_failed_cb_t)(void *userdata);
+
+/**
+ * @brief Adds a video layer to the window. Returns NULL if the window doesn't support video layers
+ * (not a KMS window).
+ */
+struct window_video_layer *window_add_video_layer(struct window *window, window_video_layer_failed_cb_t failed_cb, void *userdata);
+
+/**
+ * @brief Removes the video layer from the window and from the screen, and releases its frames.
+ */
+void window_remove_video_layer(struct window *window, struct window_video_layer *layer);
+
+/**
+ * @brief Sets where the video is shown.
+ *
+ * @param rect The video area, in physical pixels of the flutter view (logical pixels * device pixel ratio).
+ * @param crop The visible part of the video, as fractions of the video size (0..1), for example for a video wall.
+ */
+void window_video_layer_set_geometry(
+    struct window *window,
+    struct window_video_layer *layer,
+    bool visible,
+    struct aa_rect rect,
+    struct aa_rect crop
+);
+
+/**
+ * @brief Queues a new frame for the video layer. The window takes ownership of the frame (it'll call
+ * frame->release), even if the layer has failed.
+ */
+void window_video_layer_push_frame(struct window *window, struct window_video_layer *layer, const struct window_video_frame *frame);
+
+/**
+ * @brief True if the video layer has failed (see @ref window_video_layer_failed_cb_t).
+ */
+bool window_video_layer_has_failed(struct window *window, struct window_video_layer *layer);
+
 #endif  // _FLUTTERPI_SRC_WINDOW_H

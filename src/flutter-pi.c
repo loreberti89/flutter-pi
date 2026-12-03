@@ -133,7 +133,7 @@ OPTIONS:\n\
   --pixelformat <format>     Selects the pixel format to use for the framebuffers.\n\
                              If this is not specified, a good pixel format will\n\
                              be selected automatically.\n\
-                             Available pixel formats: " PIXFMT_LIST(PIXFMT_ARG_NAME
+                             Available pixel formats: " PIXFMT_RENDER_LIST(PIXFMT_ARG_NAME
     ) "\n\
   --videomode widthxheight\n\
   --videomode widthxheight@hz  Uses an output videomode that satisfies the argument.\n\
@@ -958,6 +958,16 @@ int flutterpi_respond_to_platform_message(
     }
 
     return 0;
+}
+
+struct window *flutterpi_get_main_window(struct flutterpi *flutterpi) {
+    ASSERT_NOT_NULL(flutterpi);
+    return flutterpi->compositor != NULL ? compositor_get_main_window(flutterpi->compositor) : NULL;
+}
+
+int flutterpi_get_drm_fd(struct flutterpi *flutterpi) {
+    ASSERT_NOT_NULL(flutterpi);
+    return flutterpi->drmdev != NULL ? drmdev_get_fd(flutterpi->drmdev) : -1;
 }
 
 struct texture_registry *flutterpi_get_texture_registry(struct flutterpi *flutterpi) {
@@ -1993,7 +2003,7 @@ bool flutterpi_parse_cmdline_args(int argc, char **argv, struct flutterpi_cmdlin
 
             case 'p':
                 for (unsigned i = 0; i < n_pixfmt_infos; i++) {
-                    if (streq(optarg, pixfmt_infos[i].arg_name)) {
+                    if (!pixfmt_is_yuv(pixfmt_infos[i].format) && streq(optarg, pixfmt_infos[i].arg_name)) {
                         result_out->has_pixel_format = true;
                         result_out->pixel_format = pixfmt_infos[i].format;
                         goto valid_format;
@@ -2002,7 +2012,7 @@ bool flutterpi_parse_cmdline_args(int argc, char **argv, struct flutterpi_cmdlin
 
                 LOG_ERROR(
                     "ERROR: Invalid argument for --pixelformat passed.\n"
-                    "Valid values are: " PIXFMT_LIST(PIXFMT_ARG_NAME
+                    "Valid values are: " PIXFMT_RENDER_LIST(PIXFMT_ARG_NAME
                     ) "\n"
                       "%s",
                     usage

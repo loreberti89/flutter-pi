@@ -162,6 +162,8 @@ DECLARE_REF_OPS(compositor)
 
 void compositor_get_view_geometry(struct compositor *compositor, struct view_geometry *view_geometry_out);
 
+struct window *compositor_get_main_window(struct compositor *compositor);
+
 ATTR_PURE double compositor_get_refresh_rate(struct compositor *compositor);
 
 int compositor_get_next_vblank(struct compositor *compositor, uint64_t *next_vblank_ns_out);

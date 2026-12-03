@@ -5,6 +5,8 @@
 #include <stdio.h>
 
 #include <pthread.h>
+#include <stdatomic.h>
+#include <time.h>
 
 #include <drm_fourcc.h>
 #include <gst/allocators/gstdmabuf.h>
@@ -23,6 +25,7 @@
 #include "texture_registry.h"
 #include "util/collection.h"
 #include "util/logging.h"
+#include "window.h"
 
 #ifdef DEBUG
     #define DEBUG_TRACE_BEGIN(player, name) trace_begin(player, name)
@@ -184,6 +187,21 @@ struct gstplayer {
     int64_t texture_id;
 
     struct frame_interface *frame_interface;
+
+    /**
+     * @brief Plane mode: the video is shown on a KMS plane below flutter instead of in the texture.
+     * (see gstplayer_set_plane_mode)
+     *
+     * plane_lock protects plane_window, plane_layer and plane_importer. It's taken on the streaming thread,
+     * so it's only held briefly and never while changing the pipeline state.
+     */
+    pthread_mutex_t plane_lock;
+    struct window *plane_window;
+    struct window_video_layer *plane_layer;
+    struct plane_importer *plane_importer;
+    atomic_bool plane_failed;
+    atomic_bool plane_fallback_notified;
+    struct notifier plane_fallback_notifier;
 
     GstElement *pipeline, *sink;
     GstBus *bus;
@@ -979,6 +997,14 @@ static GstPadProbeReturn on_query_appsink(GstPad *pad, GstPadProbeInfo *info, vo
 
     gst_query_add_allocation_meta(query, GST_VIDEO_META_API_TYPE, NULL);
 
+    // Tell the decoder how many of its output buffers we hold at the same time, so it allocates enough
+    // (V4L2 decoders allocate their DPB + this minimum, and default to 2). Otherwise decoding stalls
+    // waiting for a free buffer. Held at once, at worst: the texture's frames (2), the appsink last-sample (1),
+    // and in plane mode the frame on screen, the one waiting for its page flip and the next one queued (3).
+    if (gst_query_get_n_allocation_pools(query) == 0) {
+        gst_query_add_allocation_pool(query, NULL, 0, 6, 0);
+    }
+
     return GST_PAD_PROBE_HANDLED;
 }
 
@@ -1098,6 +1124,152 @@ static void on_appsink_eos(GstAppSink *appsink, void *userdata) {
     }
 }
 
+/**
+ * Plane mode
+ */
+
+static void notify_plane_fallback(struct gstplayer *player) {
+    if (!atomic_exchange(&player->plane_fallback_notified, true)) {
+        GST_PLOG_ERR(player, "PLANE", "Video plane not usable, falling back to the texture.");
+        // Non-NULL, so listeners can tell it from the initial call on notifier_listen (with NULL).
+        notifier_notify(&player->plane_fallback_notifier, player);
+    }
+}
+
+static void on_plane_layer_failed(void *userdata) {
+    struct gstplayer *player = userdata;
+
+    // Called with the window locked: only flag it and notify.
+    atomic_store(&player->plane_failed, true);
+    notify_plane_fallback(player);
+}
+
+/// Shows the sample on the video plane, if plane mode is on. Returns true if the sample was consumed.
+static bool maybe_push_sample_to_plane(struct gstplayer *player, GstSample *sample) {
+    struct window_video_frame frame;
+    bool consumed = false;
+    int ok;
+
+    // TEMP diagnostics for video stalls.
+    {
+        static double last_ms;
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        double now = ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+        GstBuffer *b = gst_sample_get_buffer(sample);
+        if (last_ms > 0 && now - last_ms > 100) {
+            LOG_ERROR_UNPREFIXED(
+                "[PLANE-DIAG] %.0f ms since previous sample (t=%.0f, pts=%.3fs)\n",
+                now - last_ms,
+                now,
+                b != NULL && GST_BUFFER_PTS_IS_VALID(b) ? GST_BUFFER_PTS(b) / 1e9 : -1.0
+            );
+        }
+        last_ms = now;
+    }
+
+    pthread_mutex_lock(&player->plane_lock);
+
+    if (player->plane_layer != NULL && !atomic_load(&player->plane_failed)) {
+        ok = plane_importer_import(player->plane_importer, sample, &frame);
+        if (ok == 0) {
+            window_video_layer_push_frame(player->plane_window, player->plane_layer, &frame);
+            consumed = true;
+        } else if (ok == EAGAIN) {
+            // skip this frame
+            consumed = true;
+        } else {
+            atomic_store(&player->plane_failed, true);
+        }
+    }
+
+    pthread_mutex_unlock(&player->plane_lock);
+
+    if (!consumed && atomic_load(&player->plane_failed)) {
+        notify_plane_fallback(player);
+    }
+
+    return consumed;
+}
+
+int gstplayer_set_plane_mode(struct gstplayer *player, bool enabled) {
+    struct window_video_layer *old_layer, *layer;
+    struct plane_importer *old_importer, *importer;
+    struct window *window;
+    GstSample *last_sample;
+    int drm_fd;
+
+    ASSERT_NOT_NULL(player);
+
+    layer = NULL;
+    importer = NULL;
+    window = flutterpi_get_main_window(player->flutterpi);
+    drm_fd = flutterpi_get_drm_fd(player->flutterpi);
+
+    if (enabled) {
+        if (window == NULL || drm_fd < 0) {
+            LOG_ERROR_UNPREFIXED("[GST-PLAYER #%" PRId64 "] [PLANE] Plane mode not available (no KMS display)\n", player->texture_id);
+            return ENOTSUP;
+        }
+
+        importer = plane_importer_new(drm_fd);
+        if (importer == NULL) {
+            return ENOMEM;
+        }
+
+        layer = window_add_video_layer(window, on_plane_layer_failed, player);
+        if (layer == NULL) {
+            plane_importer_unref(importer);
+            return ENOTSUP;
+        }
+    }
+
+    pthread_mutex_lock(&player->plane_lock);
+    old_layer = player->plane_layer;
+    old_importer = player->plane_importer;
+    player->plane_window = window;
+    player->plane_layer = layer;
+    player->plane_importer = importer;
+    atomic_store(&player->plane_failed, false);
+    atomic_store(&player->plane_fallback_notified, false);
+    pthread_mutex_unlock(&player->plane_lock);
+
+    // The streaming thread doesn't use the old layer anymore.
+    if (old_layer != NULL) {
+        window_remove_video_layer(window, old_layer);
+    }
+    if (old_importer != NULL) {
+        plane_importer_unref(old_importer);
+    }
+
+    // Show the current frame right away, the video might be paused.
+    if (enabled && player->sink != NULL) {
+        last_sample = NULL;
+        g_object_get(player->sink, "last-sample", &last_sample, NULL);
+        if (last_sample != NULL) {
+            maybe_push_sample_to_plane(player, last_sample);
+            gst_sample_unref(last_sample);
+        }
+    }
+
+    LOG_ERROR_UNPREFIXED("[GST-PLAYER #%" PRId64 "] [PLANE] Plane mode %s\n", player->texture_id, enabled ? "enabled" : "disabled");
+    return 0;
+}
+
+void gstplayer_set_plane_geometry(struct gstplayer *player, bool visible, struct aa_rect rect, struct aa_rect crop) {
+    ASSERT_NOT_NULL(player);
+
+    pthread_mutex_lock(&player->plane_lock);
+    if (player->plane_layer != NULL) {
+        window_video_layer_set_geometry(player->plane_window, player->plane_layer, visible, rect, crop);
+    }
+    pthread_mutex_unlock(&player->plane_lock);
+}
+
+struct notifier *gstplayer_get_plane_fallback_notifier(struct gstplayer *player) {
+    return &player->plane_fallback_notifier;
+}
+
 static GstFlowReturn on_appsink_new_preroll(GstAppSink *appsink, void *userdata) {
     struct video_frame *frame;
     struct gstplayer *player;
@@ -1114,6 +1286,11 @@ static GstFlowReturn on_appsink_new_preroll(GstAppSink *appsink, void *userdata)
     if (sample == NULL) {
         GST_PLOG_ERR(player, "APPSINK", "❌ try_pull_preroll returned NULL sample!");
         return GST_FLOW_ERROR;
+    }
+
+    if (maybe_push_sample_to_plane(player, sample)) {
+        gst_sample_unref(sample);
+        return GST_FLOW_OK;
     }
 
     /// TODO: Attempt to upload using gst_gl_upload here
@@ -1155,6 +1332,11 @@ static GstFlowReturn on_appsink_new_sample(GstAppSink *appsink, void *userdata) 
     }
 
     player->sample_count++;
+
+    if (maybe_push_sample_to_plane(player, sample)) {
+        gst_sample_unref(sample);
+        return GST_FLOW_OK;
+    }
 
     frame = frame_new(player->frame_interface, sample, player->has_gst_info ? &player->gst_info : NULL);
 
@@ -1479,6 +1661,17 @@ static struct gstplayer *gstplayer_new(struct flutterpi *flutterpi, const char *
     if (ok != 0)
         goto fail_deinit_error_notifier;
 
+    ok = change_notifier_init(&player->plane_fallback_notifier);
+    if (ok != 0)
+        goto fail_deinit_eos_notifier;
+
+    pthread_mutex_init(&player->plane_lock, NULL);
+    player->plane_window = NULL;
+    player->plane_layer = NULL;
+    player->plane_importer = NULL;
+    atomic_init(&player->plane_failed, false);
+    atomic_init(&player->plane_fallback_notified, false);
+
     player->flutterpi = flutterpi;
     player->userdata = userdata;
     player->video_uri = uri_owned;
@@ -1518,6 +1711,9 @@ static struct gstplayer *gstplayer_new(struct flutterpi *flutterpi, const char *
     player->has_desired_base_time = false;
     player->desired_base_time = GST_CLOCK_TIME_NONE;
     return player;
+
+fail_deinit_eos_notifier:
+    notifier_deinit(&player->eos_notifier);
 
 fail_deinit_error_notifier:
     notifier_deinit(&player->error_notifier);
@@ -1590,6 +1786,10 @@ void gstplayer_destroy(struct gstplayer *player) {
     notifier_deinit(&player->error_notifier);
     notifier_deinit(&player->eos_notifier);
     maybe_deinit(player);
+    // The pipeline is stopped, no more samples can arrive.
+    gstplayer_set_plane_mode(player, false);
+    notifier_deinit(&player->plane_fallback_notifier);
+    pthread_mutex_destroy(&player->plane_lock);
     if (player->sync_clock != NULL) {
         gst_object_unref(player->sync_clock);
         player->sync_clock = NULL;

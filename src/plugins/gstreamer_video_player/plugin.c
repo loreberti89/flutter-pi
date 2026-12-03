@@ -52,6 +52,7 @@ struct gstplayer_meta {
     struct listener *video_info_listener;
     struct listener *buffering_state_listener;
     struct listener *eos_listener;
+    struct listener *plane_fallback_listener;
 };
 
 static struct plugin {
@@ -410,6 +411,29 @@ static enum listener_return on_buffering_state_notify(void *arg, void *userdata)
     return kNoAction;
 }
 
+static enum listener_return on_plane_fallback_notify(void *arg, void *userdata) {
+    struct gstplayer_meta *meta;
+
+    ASSERT_NOT_NULL(userdata);
+    meta = userdata;
+
+    // notifier_listen calls listeners right away with NULL: that's not a fallback.
+    if (arg == NULL) {
+        return kNoAction;
+    }
+
+    // Sent on a separate channel: the video_player event channel is owned by the video_player package,
+    // which ignores unknown events.
+    platch_call_std(
+        "flutter-pi/gstreamerVideoPlayer/plane",
+        "planeFallback",
+        &STDMAP1(STDSTRING("textureId"), STDINT64(gstplayer_get_texture_id(meta->player))),
+        NULL,
+        NULL
+    );
+    return kNoAction;
+}
+
 static enum listener_return on_eos_notify(void *arg, void *userdata) {
     struct gstplayer_meta *meta;
     (void) arg;
@@ -460,6 +484,12 @@ static int on_receive_evch(char *channel, struct platch_obj *object, FlutterPlat
         if (meta->eos_listener == NULL) {
             LOG_ERROR("Couldn't listen for eos events in gstplayer.\n");
         }
+
+        meta->plane_fallback_listener =
+            notifier_listen(gstplayer_get_plane_fallback_notifier(player), on_plane_fallback_notify, NULL, meta);
+        if (meta->plane_fallback_listener == NULL) {
+            LOG_ERROR("Couldn't listen for plane fallback events in gstplayer.\n");
+        }
     } else if (streq("cancel", method)) {
         platch_respond_success_std(responsehandle, NULL);
         meta->has_listener = false;
@@ -475,6 +505,10 @@ static int on_receive_evch(char *channel, struct platch_obj *object, FlutterPlat
         if (meta->eos_listener != NULL) {
             notifier_unlisten(gstplayer_get_eos_notifier(player), meta->eos_listener);
             meta->eos_listener = NULL;
+        }
+        if (meta->plane_fallback_listener != NULL) {
+            notifier_unlisten(gstplayer_get_plane_fallback_notifier(player), meta->plane_fallback_listener);
+            meta->plane_fallback_listener = NULL;
         }
     } else {
         return platch_respond_not_implemented(responsehandle);
@@ -581,6 +615,7 @@ static struct gstplayer_meta *create_meta(int64_t texture_id, struct gstplayer *
     meta->video_info_listener = NULL;
     meta->buffering_state_listener = NULL;
     meta->eos_listener = NULL;
+    meta->plane_fallback_listener = NULL;
     return meta;
 }
 
@@ -617,6 +652,10 @@ static void dispose_player(struct gstplayer *player, bool plugin_registry_locked
     if (meta->eos_listener != NULL) {
         notifier_unlisten(gstplayer_get_eos_notifier(player), meta->eos_listener);
         meta->eos_listener = NULL;
+    }
+    if (meta->plane_fallback_listener != NULL) {
+        notifier_unlisten(gstplayer_get_plane_fallback_notifier(player), meta->plane_fallback_listener);
+        meta->plane_fallback_listener = NULL;
     }
 
     destroy_meta(meta);
@@ -1857,6 +1896,103 @@ static int on_play_at_v2(const struct raw_std_value *arg, FlutterPlatformMessage
     return platch_respond_success_std(responsehandle, &STDNULL);
 }
 
+static struct gstplayer *get_player_from_raw_map_arg(const struct raw_std_value *arg, FlutterPlatformMessageResponseHandle *responsehandle) {
+    const struct raw_std_value *texture_id_value;
+
+    if (!raw_std_value_is_map(arg)) {
+        platch_respond_illegal_arg_std(responsehandle, "Expected `arg` to be a Map.");
+        return NULL;
+    }
+
+    texture_id_value = raw_std_map_find_str(arg, "textureId");
+    if (texture_id_value == NULL || !raw_std_value_is_int(texture_id_value)) {
+        platch_respond_illegal_arg_std(responsehandle, "Expected `arg['textureId']` to be an integer.");
+        return NULL;
+    }
+
+    return get_player_from_texture_id_with_custom_errmsg(
+        raw_std_value_as_int(texture_id_value),
+        responsehandle,
+        "Expected `arg['textureId']` to be a valid texture id."
+    );
+}
+
+/// arg: {textureId: int, enabled: bool}. Responds with false if plane mode isn't available
+/// (the video stays in the texture then).
+static int on_set_plane_mode_v2(const struct raw_std_value *arg, FlutterPlatformMessageResponseHandle *responsehandle) {
+    const struct raw_std_value *enabled_value;
+    struct gstplayer *player;
+    int ok;
+
+    player = get_player_from_raw_map_arg(arg, responsehandle);
+    if (player == NULL) {
+        return 0;
+    }
+
+    enabled_value = raw_std_map_find_str(arg, "enabled");
+    if (enabled_value == NULL || !raw_std_value_is_bool(enabled_value)) {
+        return platch_respond_illegal_arg_std(responsehandle, "Expected `arg['enabled']` to be a bool.");
+    }
+
+    ok = gstplayer_set_plane_mode(player, raw_std_value_as_bool(enabled_value));
+    return platch_respond_success_std(responsehandle, &STDBOOL(ok == 0));
+}
+
+/// Reads a list of 4 numbers (x, y, width, height).
+static bool get_rect_from_map(const struct raw_std_value *map, const char *key, struct aa_rect *rect_out) {
+    const struct raw_std_value *list;
+    double values[4];
+
+    list = raw_std_map_find_str(map, key);
+    if (list == NULL || !raw_std_value_is_list(list) || raw_std_list_get_size(list) != 4) {
+        return false;
+    }
+
+    for (size_t i = 0; i < 4; i++) {
+        const struct raw_std_value *value = raw_std_list_get_nth_element(list, i);
+        if (raw_std_value_is_float64(value)) {
+            values[i] = raw_std_value_as_float64(value);
+        } else if (raw_std_value_is_int(value)) {
+            values[i] = (double) raw_std_value_as_int(value);
+        } else {
+            return false;
+        }
+    }
+
+    *rect_out = (struct aa_rect){ .offset = VEC2F(values[0], values[1]), .size = VEC2F(values[2], values[3]) };
+    return true;
+}
+
+/// arg: {textureId: int, visible: bool, rect: [x, y, w, h], crop: [x, y, w, h]}
+/// rect is in physical pixels of the flutter view, crop in fractions of the video size.
+static int on_set_plane_geometry_v2(const struct raw_std_value *arg, FlutterPlatformMessageResponseHandle *responsehandle) {
+    const struct raw_std_value *visible_value;
+    struct gstplayer *player;
+    struct aa_rect rect, crop;
+
+    player = get_player_from_raw_map_arg(arg, responsehandle);
+    if (player == NULL) {
+        return 0;
+    }
+
+    visible_value = raw_std_map_find_str(arg, "visible");
+    if (visible_value == NULL || !raw_std_value_is_bool(visible_value)) {
+        return platch_respond_illegal_arg_std(responsehandle, "Expected `arg['visible']` to be a bool.");
+    }
+
+    if (!get_rect_from_map(arg, "rect", &rect)) {
+        return platch_respond_illegal_arg_std(responsehandle, "Expected `arg['rect']` to be a list of 4 numbers.");
+    }
+
+    if (!get_rect_from_map(arg, "crop", &crop)) {
+        return platch_respond_illegal_arg_std(responsehandle, "Expected `arg['crop']` to be a list of 4 numbers.");
+    }
+
+    gstplayer_set_plane_geometry(player, raw_std_value_as_bool(visible_value), rect, crop);
+
+    return platch_respond_success_std(responsehandle, &STDNULL);
+}
+
 static int on_receive_method_channel_v2(char *channel, struct platch_obj *object, FlutterPlatformMessageResponseHandle *responsehandle) {
     const struct raw_std_value *envelope, *method, *arg;
 
@@ -1912,6 +2048,10 @@ static int on_receive_method_channel_v2(char *channel, struct platch_obj *object
         return on_get_net_clock_time_v2(arg, responsehandle);
     } else if (raw_std_string_equals(method, "isNetClockSynced")) {
         return on_is_net_clock_synced_v2(arg, responsehandle);
+    } else if (raw_std_string_equals(method, "setPlaneMode")) {
+        return on_set_plane_mode_v2(arg, responsehandle);
+    } else if (raw_std_string_equals(method, "setPlaneGeometry")) {
+        return on_set_plane_geometry_v2(arg, responsehandle);
     } else if (raw_std_string_equals(method, "playAt")) {
         return on_play_at_v2(arg, responsehandle);
     } else {

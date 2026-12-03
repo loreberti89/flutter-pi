@@ -2685,6 +2685,17 @@ int kms_req_builder_push_fb_layer(
             if (plane->has_blend_mode && plane->supported_blend_modes[kNone_DrmBlendMode]) {
                 drmModeAtomicAddProperty(builder->req, plane_id, plane->ids.pixel_blend_mode, kNone_DrmBlendMode);
             }
+        } else {
+            // Layers above the bottom one are blended over it. Set this explicitly, because the plane might
+            // have been the (opaque, blend mode None) bottom layer of an earlier commit. Flutter renders
+            // premultiplied alpha.
+            if (plane->has_alpha) {
+                drmModeAtomicAddProperty(builder->req, plane_id, plane->ids.alpha, plane->max_alpha);
+            }
+
+            if (plane->has_blend_mode && plane->supported_blend_modes[kPremultiplied_DrmBlendMode]) {
+                drmModeAtomicAddProperty(builder->req, plane_id, plane->ids.pixel_blend_mode, kPremultiplied_DrmBlendMode);
+            }
         }
     }
 

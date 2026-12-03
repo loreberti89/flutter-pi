@@ -175,6 +175,14 @@ bool flutterpi_parse_cmdline_args(int argc, char **argv, struct flutterpi_cmdlin
 
 struct texture_registry *flutterpi_get_texture_registry(struct flutterpi *flutterpi);
 
+struct window;
+
+/// The window flutter is shown in. NULL before the compositor exists.
+struct window *flutterpi_get_main_window(struct flutterpi *flutterpi);
+
+/// The KMS device fd, for adding framebuffers of video frames. -1 without KMS.
+int flutterpi_get_drm_fd(struct flutterpi *flutterpi);
+
 struct plugin_registry *flutterpi_get_plugin_registry(struct flutterpi *flutterpi);
 
 FlutterPlatformMessageResponseHandle *

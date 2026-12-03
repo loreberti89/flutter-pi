@@ -11,6 +11,7 @@
 #include "window.h"
 #include <stdio.h>
 #include <errno.h>
+#include <math.h>
 #include <stdlib.h>
 
 #include <pthread.h>
@@ -26,6 +27,7 @@
 #include "surface.h"
 #include "tracer.h"
 #include "util/collection.h"
+#include "util/list.h"
 #include "util/logging.h"
 #include "util/refcounting.h"
 #include <time.h>
@@ -174,6 +176,18 @@ struct window {
 
         bool logged_cursor_plane_allocation_failed;
         bool has_cursor_plane;
+
+        /// Video layers (see @ref window_add_video_layer), bottom-most first.
+        struct list_head video_layers;
+
+        /// True if a video layer changed since the last commit (new frame, geometry, removed layer).
+        bool video_dirty;
+
+        /// Commits video changes without waiting for a new flutter frame. Started with the first video layer.
+        bool has_video_presenter;
+        bool stop_video_presenter;
+        pthread_t video_presenter;
+        pthread_cond_t video_presenter_cond;
     } kms;
 
     /**
@@ -883,6 +897,7 @@ static EGLSurface kms_window_get_egl_surface(struct window *window);
 #endif
 
 static void kms_window_deinit(struct window *window);
+static void kms_window_stop_video_presenter(struct window *window);
 static int kms_window_set_cursor_locked(
     // clang-format off
     struct window *window,
@@ -1005,6 +1020,11 @@ MUST_CHECK struct window *kms_window_new(
     window->kms.should_apply_mode = true;
     window->kms.cursor = NULL;
     window->kms.pointer_icon = NULL;
+    list_inithead(&window->kms.video_layers);
+    window->kms.video_dirty = false;
+    window->kms.has_video_presenter = false;
+    window->kms.stop_video_presenter = false;
+    pthread_cond_init(&window->kms.video_presenter_cond, NULL);
     window->renderer_type = renderer_type;
     if (gl_renderer != NULL) {
 #ifdef HAVE_EGL_GLES2
@@ -1038,6 +1058,9 @@ fail_free_window:
 }
 
 void kms_window_deinit(struct window *window) {
+    kms_window_stop_video_presenter(window);
+    pthread_cond_destroy(&window->kms.video_presenter_cond);
+
     /// TODO: Do we really need to do this?
     /*
     struct kms_req_builder *builder;
@@ -1086,89 +1109,231 @@ void kms_window_deinit(struct window *window) {
     window_deinit(window);
 }
 
-struct frame {
-    struct tracer *tracer;
-    struct kms_req *req;
-    bool unset_should_apply_mode_on_commit;
+/*
+ * Video layers
+ */
+
+struct video_frame_box {
+    refcount_t n_refs;
+    struct window_video_frame frame;
 };
 
-UNUSED static void on_scanout(struct drmdev *drmdev, uint64_t vblank_ns, void *userdata) {
-    ASSERT_NOT_NULL(drmdev);
-    (void) drmdev;
-    (void) vblank_ns;
-    (void) userdata;
+struct window_video_layer {
+    struct list_head entry;
 
-    /// TODO: What should we do here?
-}
+    window_video_layer_failed_cb_t failed_cb;
+    void *failed_cb_userdata;
+    bool failed;
 
-static void on_present_frame(void *userdata) {
-    struct frame *frame;
-    int ok;
-    struct timespec start, end;
+    bool visible;
+    bool has_geometry;
+    struct aa_rect rect;
+    struct aa_rect crop;
 
-    ASSERT_NOT_NULL(userdata);
-    frame = userdata;
+    /// The newest frame, not committed yet.
+    struct video_frame_box *pending;
 
-    clock_gettime(CLOCK_MONOTONIC, &start);
+    /// The last committed frame. (The KMS requests using it hold their own references.)
+    struct video_frame_box *current;
+};
 
-    ok = kms_req_commit_blocking(frame->req, NULL);
+static struct video_frame_box *video_frame_box_new(const struct window_video_frame *frame) {
+    struct video_frame_box *box;
 
-    clock_gettime(CLOCK_MONOTONIC, &end);
-
-
-
-
-    if (ok != 0) {
-        LOG_ERROR("Could not commit frame request.\n");
+    box = malloc(sizeof *box);
+    if (box == NULL) {
+        return NULL;
     }
 
-    tracer_unref(frame->tracer);
-    kms_req_unref(frame->req);
-    free(frame);
+    box->n_refs = REFCOUNT_INIT_1;
+    box->frame = *frame;
+    return box;
 }
 
-static void on_cancel_frame(void *userdata) {
-    struct frame *frame;
-    ASSERT_NOT_NULL(userdata);
-
-    frame = userdata;
-
-    tracer_unref(frame->tracer);
-    kms_req_unref(frame->req);
-    free(frame);
+static struct video_frame_box *video_frame_box_ref(struct video_frame_box *box) {
+    refcount_inc(&box->n_refs);
+    return box;
 }
 
-static int kms_window_push_composition_locked(struct window *window, struct fl_layer_composition *composition) {
-    struct kms_req_builder *builder;
-    struct kms_req *req;
-    struct frame *frame;
+static void video_frame_box_unref(struct video_frame_box *box) {
+    if (!refcount_dec(&box->n_refs)) {
+        box->frame.release(box->frame.userdata);
+        free(box);
+    }
+}
+
+static void on_release_video_frame_layer(void *userdata) {
+    video_frame_box_unref(userdata);
+}
+
+static void video_layer_mark_failed_locked(struct window_video_layer *layer) {
+    if (!layer->failed) {
+        layer->failed = true;
+        if (layer->failed_cb != NULL) {
+            layer->failed_cb(layer->failed_cb_userdata);
+        }
+    }
+}
+
+/**
+ * Computes the KMS source & destination rectangles of a video layer.
+ * Returns false if the layer is not visible on screen.
+ */
+static uint32_t double_to_fp1616(double v) {
+    return (uint32_t) llround(v * 65536.0);
+}
+
+static bool video_layer_get_kms_rects_locked(
+    struct window *window,
+    struct window_video_layer *layer,
+    const struct video_frame_box *box,
+    struct kms_fb_layer *out
+) {
+    struct aa_rect dst;
+    struct quad quad;
+    double src_x, src_y, src_w, src_h;
+    double display_w, display_h;
+
+    quad = transform_aa_rect(window->view_to_display_transform, layer->rect);
+    dst = quad_get_aa_bounding_rect(quad);
+
+    // The visible part of the video, in framebuffer pixels.
+    src_x = box->frame.src_x + layer->crop.offset.x * box->frame.src_w;
+    src_y = box->frame.src_y + layer->crop.offset.y * box->frame.src_h;
+    src_w = layer->crop.size.x * box->frame.src_w;
+    src_h = layer->crop.size.y * box->frame.src_h;
+
+    if (dst.size.x < 1 || dst.size.y < 1 || src_w < 1 || src_h < 1) {
+        return false;
+    }
+
+    // Clip the destination to the display, and the source accordingly.
+    // With a 180° display rotation the source is clipped from the other side.
+    display_w = window->kms.mode->hdisplay;
+    display_h = window->kms.mode->vdisplay;
+    bool flipped = window->rotation.rotate_180;
+    double scale_x = src_w / dst.size.x, scale_y = src_h / dst.size.y;
+
+    if (dst.offset.x < 0) {
+        double d = -dst.offset.x;
+        if (!flipped) src_x += d * scale_x;
+        src_w -= d * scale_x;
+        dst.size.x -= d;
+        dst.offset.x = 0;
+    }
+    if (dst.offset.y < 0) {
+        double d = -dst.offset.y;
+        if (!flipped) src_y += d * scale_y;
+        src_h -= d * scale_y;
+        dst.size.y -= d;
+        dst.offset.y = 0;
+    }
+    if (dst.offset.x + dst.size.x > display_w) {
+        double d = dst.offset.x + dst.size.x - display_w;
+        if (flipped) src_x += d * scale_x;
+        src_w -= d * scale_x;
+        dst.size.x -= d;
+    }
+    if (dst.offset.y + dst.size.y > display_h) {
+        double d = dst.offset.y + dst.size.y - display_h;
+        if (flipped) src_y += d * scale_y;
+        src_h -= d * scale_y;
+        dst.size.y -= d;
+    }
+
+    if (dst.size.x < 1 || dst.size.y < 1 || src_w < 1 || src_h < 1) {
+        return false;
+    }
+
+    out->drm_fb_id = box->frame.drm_fb_id;
+    out->format = box->frame.format;
+    out->has_modifier = box->frame.has_modifier;
+    out->modifier = box->frame.modifier;
+    out->src_x = double_to_fp1616(src_x);
+    out->src_y = double_to_fp1616(src_y);
+    out->src_w = double_to_fp1616(src_w);
+    out->src_h = double_to_fp1616(src_h);
+    out->dst_x = (int32_t) round(dst.offset.x);
+    out->dst_y = (int32_t) round(dst.offset.y);
+    out->dst_w = (int32_t) round(dst.size.x);
+    out->dst_h = (int32_t) round(dst.size.y);
+    out->has_rotation = true;
+    out->rotation = flipped ? PLANE_TRANSFORM_ROTATE_180 : PLANE_TRANSFORM_ROTATE_0;
+    out->enforce_rotation = true;
+    out->has_in_fence_fd = false;
+    out->in_fence_fd = 0;
+    out->prefer_cursor = false;
+    return true;
+}
+
+/**
+ * Pushes all presentable video layers. Returns true if at least one was pushed.
+ */
+static bool kms_window_push_video_layers_locked(struct window *window, struct kms_req_builder *builder) {
+    bool pushed_any = false;
     int ok;
 
-    ASSERT_NOT_NULL(window);
-    ASSERT_NOT_NULL(composition);
+    list_for_each_entry(struct window_video_layer, layer, &window->kms.video_layers, entry) {
+        struct kms_fb_layer fb_layer;
 
-    // If flutter won't request frames (because the vsync callback is broken),
-    // we'll wait here for the previous frame to be presented / rendered.
-    // Otherwise the surface_swap_buffers at the bottom might allocate an
-    // additional buffer and we'll potentially use more buffers than we're
-    // trying to use.
-    // if (!window->use_frame_requests) {
-    //     TRACER_BEGIN(window->tracer, "window_request_frame_and_wait_for_begin");
-    //     ok = window_request_frame_and_wait_for_begin(window);
-    //     TRACER_END(window->tracer, "window_request_frame_and_wait_for_begin");
-    //     if (ok != 0) {
-    //         LOG_ERROR("Could not wait for frame begin.\n");
-    //         return ok;
-    //     }
-    // }
+        if (layer->failed) {
+            continue;
+        }
 
-    /// TODO: If we don't have new revisions, we don't need to scanout anything.
-    fl_layer_composition_swap_ptrs(&window->composition, composition);
+        // From now on, the newest frame is the current one.
+        if (layer->pending != NULL) {
+            if (layer->current != NULL) {
+                video_frame_box_unref(layer->current);
+            }
+            layer->current = layer->pending;
+            layer->pending = NULL;
+        }
+
+        if (!layer->visible || !layer->has_geometry || layer->current == NULL) {
+            continue;
+        }
+
+        // Video planes can only be rotated by 0° or 180°.
+        if (window->rotation.rotate_90 || window->rotation.rotate_270) {
+            LOG_ERROR("Video layers are not supported with a 90° or 270° rotated display.\n");
+            video_layer_mark_failed_locked(layer);
+            continue;
+        }
+
+        if (!video_layer_get_kms_rects_locked(window, layer, layer->current, &fb_layer)) {
+            continue;
+        }
+
+        ok = kms_req_builder_push_fb_layer(
+            builder,
+            &fb_layer,
+            on_release_video_frame_layer,
+            NULL,
+            video_frame_box_ref(layer->current),
+            NULL
+        );
+        if (ok != 0) {
+            LOG_ERROR("Couldn't find a fitting KMS plane for a video layer. Falling back.\n");
+            video_frame_box_unref(layer->current);
+            video_layer_mark_failed_locked(layer);
+            continue;
+        }
+
+        pushed_any = true;
+    }
+
+    return pushed_any;
+}
+
+static struct kms_req *kms_window_build_req_locked(struct window *window, bool with_video, bool *has_video_out) {
+    struct kms_req_builder *builder;
+    struct kms_req *req;
+    bool has_video;
+    int ok;
 
     builder = drmdev_create_request_builder(window->kms.drmdev, window->kms.crtc->id);
     if (builder == NULL) {
-        ok = ENOMEM;
-        goto fail_unref_builder;
+        return NULL;
     }
 
     // We only set the mode once, at the first atomic request.
@@ -1186,13 +1351,18 @@ static int kms_window_push_composition_locked(struct window *window, struct fl_l
         }
     }
 
-    for (size_t i = 0; i < fl_layer_composition_get_n_layers(composition); i++) {
-        struct fl_layer *layer = fl_layer_composition_peek_layer(composition, i);
+    // Video layers go below the flutter layers.
+    has_video = with_video && kms_window_push_video_layers_locked(window, builder);
 
-        ok = surface_present_kms(layer->surface, &layer->props, builder);
-        if (ok != 0) {
-            LOG_ERROR("Couldn't present flutter layer on screen. surface_present_kms: %s\n", strerror(ok));
-            goto fail_unref_builder;
+    if (window->composition != NULL) {
+        for (size_t i = 0; i < fl_layer_composition_get_n_layers(window->composition); i++) {
+            struct fl_layer *layer = fl_layer_composition_peek_layer(window->composition, i);
+
+            ok = surface_present_kms(layer->surface, &layer->props, builder);
+            if (ok != 0) {
+                LOG_ERROR("Couldn't present flutter layer on screen. surface_present_kms: %s\n", strerror(ok));
+                goto fail_unref_builder;
+            }
         }
     }
 
@@ -1239,85 +1409,284 @@ static int kms_window_push_composition_locked(struct window *window, struct fl_l
     }
 
     req = kms_req_builder_build(builder);
-    if (req == NULL) {
-        goto fail_unref_builder;
-    }
-
     kms_req_builder_unref(builder);
-    builder = NULL;
-
-    frame = malloc(sizeof *frame);
-    if (frame == NULL) {
-        goto fail_unref_req;
+    if (req == NULL) {
+        return NULL;
     }
 
-    frame->req = req;
-    frame->tracer = tracer_ref(window->tracer);
-    frame->unset_should_apply_mode_on_commit = window->kms.should_apply_mode;
-
-    frame_scheduler_present_frame(window->frame_scheduler, on_present_frame, frame, on_cancel_frame);
-
-    // if (window->present_mode == kDoubleBufferedVsync_PresentMode) {
-    //     TRACER_BEGIN(window->tracer, "kms_req_builder_commit");
-    //     ok = kms_req_commit(req, /* blocking: */ false);
-    //     TRACER_END(window->tracer, "kms_req_builder_commit");
-    //
-    //     if (ok != 0) {
-    //         LOG_ERROR("Could not commit frame request.\n");
-    //         goto fail_unref_window2;
-    //     }
-    //
-    //     if (window->set_set_mode) {
-    //         window->set_mode = false;
-    //         window->set_set_mode = false;
-    //     }
-    // } else {
-    //     ASSERT_EQUALS(window->present_mode, kTripleBufferedVsync_PresentMode);
-    //
-    //     if (window->present_immediately) {
-    //         TRACER_BEGIN(window->tracer, "kms_req_builder_commit");
-    //         ok = kms_req_commit(req, /* blocking: */ false);
-    //         TRACER_END(window->tracer, "kms_req_builder_commit");
-    //
-    //         if (ok != 0) {
-    //             LOG_ERROR("Could not commit frame request.\n");
-    //             goto fail_unref_window2;
-    //         }
-    //
-    //         if (window->set_set_mode) {
-    //             window->set_mode = false;
-    //             window->set_set_mode = false;
-    //         }
-    //
-    //         window->present_immediately = false;
-    //     } else {
-    //         if (window->next_frame != NULL) {
-    //             /// FIXME: Call the release callbacks when the kms_req is destroyed, not when it's unrefed.
-    //             /// Not sure this here will lead to the release callbacks being called multiple times.
-    //             kms_req_call_release_callbacks(window->next_frame);
-    //             kms_req_unref(window->next_frame);
-    //         }
-    //
-    //         window->next_frame = kms_req_ref(req);
-    //         window->set_set_mode = window->set_mode;
-    //     }
-    // }
-
-    // KMS Req is committed now and drmdev keeps a ref
-    // on it internally, so we don't need to keep this one.
-    // kms_req_unref(req);
-
-    // window_on_rendering_complete(window);
-
-    return 0;
-
-fail_unref_req:
-    kms_req_unref(req);
-    return ok;
+    *has_video_out = has_video;
+    return req;
 
 fail_unref_builder:
     kms_req_builder_unref(builder);
+    return NULL;
+}
+
+/**
+ * Commits the current flutter composition together with the newest frame of every video layer.
+ * Blocks until the commit is on screen.
+ */
+// TEMP diagnostics for video stalls.
+static double diag_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+}
+
+static int kms_window_commit_locked_impl(struct window *window);
+
+static int kms_window_commit_locked_diag(struct window *window, const char *who) {
+    double t0 = diag_now_ms();
+    int ok = kms_window_commit_locked_impl(window);
+    double dt = diag_now_ms() - t0;
+    if (dt > 50) {
+        LOG_ERROR_UNPREFIXED("[PLANE-DIAG] slow commit by %s: %.1f ms (t=%.0f)\n", who, dt, t0);
+    }
     return ok;
+}
+
+static int kms_window_commit_locked_impl(struct window *window) {
+    struct kms_req *req;
+    bool has_video;
+    int ok;
+
+    // The commit below includes the newest video frames.
+    window->kms.video_dirty = false;
+
+    req = kms_window_build_req_locked(window, true, &has_video);
+    if (req == NULL) {
+        return EIO;
+    }
+
+    TRACER_BEGIN(window->tracer, "kms_req_commit_blocking");
+    ok = kms_req_commit_blocking(req, NULL);
+    TRACER_END(window->tracer, "kms_req_commit_blocking");
+    kms_req_unref(req);
+
+    if (ok != 0 && has_video) {
+        // The driver didn't accept the video layers (scaling limits, bandwidth, ...).
+        // Show the flutter layers at least, the videos fall back.
+        LOG_ERROR("Couldn't commit video layers. Falling back.\n");
+        list_for_each_entry(struct window_video_layer, layer, &window->kms.video_layers, entry) {
+            if (layer->visible && layer->current != NULL) {
+                video_layer_mark_failed_locked(layer);
+            }
+        }
+
+        req = kms_window_build_req_locked(window, false, &has_video);
+        if (req == NULL) {
+            return EIO;
+        }
+
+        ok = kms_req_commit_blocking(req, NULL);
+        kms_req_unref(req);
+    }
+
+    if (ok != 0) {
+        LOG_ERROR("Could not commit frame request.\n");
+    }
+
+    return ok;
+}
+
+static void *video_presenter_entry(void *userdata) {
+    struct window *window = userdata;
+
+    pthread_setname_np(pthread_self(), "video-presenter");
+
+    window_lock(window);
+    while (true) {
+        while (!window->kms.stop_video_presenter && !window->kms.video_dirty) {
+            pthread_cond_wait(&window->kms.video_presenter_cond, &window->lock);
+        }
+
+        if (window->kms.stop_video_presenter) {
+            break;
+        }
+
+        kms_window_commit_locked_diag(window, "video");
+    }
+    window_unlock(window);
+
+    return NULL;
+}
+
+static void kms_window_mark_video_dirty_locked(struct window *window) {
+    window->kms.video_dirty = true;
+    pthread_cond_signal(&window->kms.video_presenter_cond);
+}
+
+struct window_video_layer *window_add_video_layer(struct window *window, window_video_layer_failed_cb_t failed_cb, void *userdata) {
+    struct window_video_layer *layer;
+    int ok;
+
+    ASSERT_NOT_NULL(window);
+
+    if (window->push_composition != kms_window_push_composition) {
+        return NULL;
+    }
+
+    layer = malloc(sizeof *layer);
+    if (layer == NULL) {
+        return NULL;
+    }
+
+    list_inithead(&layer->entry);
+    layer->failed_cb = failed_cb;
+    layer->failed_cb_userdata = userdata;
+    layer->failed = false;
+    layer->visible = false;
+    layer->has_geometry = false;
+    layer->rect = (struct aa_rect){ 0 };
+    layer->crop = (struct aa_rect){ .offset = VEC2F(0, 0), .size = VEC2F(1, 1) };
+    layer->pending = NULL;
+    layer->current = NULL;
+
+    window_lock(window);
+
+    if (!window->kms.has_video_presenter) {
+        window->kms.stop_video_presenter = false;
+        ok = pthread_create(&window->kms.video_presenter, NULL, video_presenter_entry, window);
+        if (ok != 0) {
+            LOG_ERROR("Couldn't start the video presenter thread. pthread_create: %s\n", strerror(ok));
+            window_unlock(window);
+            free(layer);
+            return NULL;
+        }
+        window->kms.has_video_presenter = true;
+    }
+
+    list_addtail(&layer->entry, &window->kms.video_layers);
+
+    window_unlock(window);
+
+    return layer;
+}
+
+static void video_layer_release_frames(struct window_video_layer *layer) {
+    if (layer->pending != NULL) {
+        video_frame_box_unref(layer->pending);
+        layer->pending = NULL;
+    }
+    if (layer->current != NULL) {
+        video_frame_box_unref(layer->current);
+        layer->current = NULL;
+    }
+}
+
+void window_remove_video_layer(struct window *window, struct window_video_layer *layer) {
+    ASSERT_NOT_NULL(window);
+    ASSERT_NOT_NULL(layer);
+
+    window_lock(window);
+
+    list_del(&layer->entry);
+    video_layer_release_frames(layer);
+
+    // Commit once more so the video disappears from the screen.
+    kms_window_mark_video_dirty_locked(window);
+
+    window_unlock(window);
+
+    free(layer);
+}
+
+void window_video_layer_set_geometry(
+    struct window *window,
+    struct window_video_layer *layer,
+    bool visible,
+    struct aa_rect rect,
+    struct aa_rect crop
+) {
+    ASSERT_NOT_NULL(window);
+    ASSERT_NOT_NULL(layer);
+
+    window_lock(window);
+
+    layer->visible = visible;
+    layer->has_geometry = true;
+    layer->rect = rect;
+    layer->crop = crop;
+
+    if (!layer->failed) {
+        kms_window_mark_video_dirty_locked(window);
+    }
+
+    window_unlock(window);
+}
+
+void window_video_layer_push_frame(struct window *window, struct window_video_layer *layer, const struct window_video_frame *frame) {
+    struct video_frame_box *box;
+
+    ASSERT_NOT_NULL(window);
+    ASSERT_NOT_NULL(layer);
+    ASSERT_NOT_NULL(frame);
+
+    box = video_frame_box_new(frame);
+    if (box == NULL) {
+        frame->release(frame->userdata);
+        return;
+    }
+
+    window_lock(window);
+
+    if (layer->failed) {
+        window_unlock(window);
+        video_frame_box_unref(box);
+        return;
+    }
+
+    // Only the newest frame is shown. If the previous one wasn't committed yet, it's dropped.
+    if (layer->pending != NULL) {
+        video_frame_box_unref(layer->pending);
+    }
+    layer->pending = box;
+
+    kms_window_mark_video_dirty_locked(window);
+
+    window_unlock(window);
+}
+
+bool window_video_layer_has_failed(struct window *window, struct window_video_layer *layer) {
+    bool failed;
+
+    ASSERT_NOT_NULL(window);
+    ASSERT_NOT_NULL(layer);
+
+    window_lock(window);
+    failed = layer->failed;
+    window_unlock(window);
+
+    return failed;
+}
+
+static void kms_window_stop_video_presenter(struct window *window) {
+    window_lock(window);
+    bool running = window->kms.has_video_presenter;
+    window->kms.stop_video_presenter = true;
+    pthread_cond_signal(&window->kms.video_presenter_cond);
+    window_unlock(window);
+
+    if (running) {
+        pthread_join(window->kms.video_presenter, NULL);
+        window->kms.has_video_presenter = false;
+    }
+
+    list_for_each_entry_safe(struct window_video_layer, layer, &window->kms.video_layers, entry) {
+        list_del(&layer->entry);
+        video_layer_release_frames(layer);
+        free(layer);
+    }
+}
+
+static int kms_window_push_composition_locked(struct window *window, struct fl_layer_composition *composition) {
+    ASSERT_NOT_NULL(window);
+    ASSERT_NOT_NULL(composition);
+
+    /// TODO: If we don't have new revisions, we don't need to scanout anything.
+    fl_layer_composition_swap_ptrs(&window->composition, composition);
+
+    return kms_window_commit_locked_diag(window, "flutter");
 }
 
 static int kms_window_push_composition(struct window *window, struct fl_layer_composition *composition) {

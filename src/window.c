@@ -15,6 +15,8 @@
 #include <stdlib.h>
 
 #include <pthread.h>
+#include <stdatomic.h>
+#include <unistd.h>
 
 #include <flutter_embedder.h>
 
@@ -179,6 +181,10 @@ struct window {
 
         /// Video layers (see @ref window_add_video_layer), bottom-most first.
         struct list_head video_layers;
+
+        /// Protects the pending video frames, video_dirty and stop_video_presenter, so that producers can queue
+        /// frames while a (blocking) commit holds the window lock. Taken after the window lock, never before.
+        pthread_mutex_t video_lock;
 
         /// True if a video layer changed since the last commit (new frame, geometry, removed layer).
         bool video_dirty;
@@ -1024,6 +1030,7 @@ MUST_CHECK struct window *kms_window_new(
     window->kms.video_dirty = false;
     window->kms.has_video_presenter = false;
     window->kms.stop_video_presenter = false;
+    pthread_mutex_init(&window->kms.video_lock, NULL);
     pthread_cond_init(&window->kms.video_presenter_cond, NULL);
     window->renderer_type = renderer_type;
     if (gl_renderer != NULL) {
@@ -1060,6 +1067,7 @@ fail_free_window:
 void kms_window_deinit(struct window *window) {
     kms_window_stop_video_presenter(window);
     pthread_cond_destroy(&window->kms.video_presenter_cond);
+    pthread_mutex_destroy(&window->kms.video_lock);
 
     /// TODO: Do we really need to do this?
     /*
@@ -1121,16 +1129,19 @@ struct video_frame_box {
 struct window_video_layer {
     struct list_head entry;
 
+    /// Stacking order among video layers: higher is on top (see window_video_layer_set_z).
+    int z;
+
     window_video_layer_failed_cb_t failed_cb;
     void *failed_cb_userdata;
-    bool failed;
+    atomic_bool failed;
 
     bool visible;
     bool has_geometry;
     struct aa_rect rect;
     struct aa_rect crop;
 
-    /// The newest frame, not committed yet.
+    /// The newest frame, not committed yet. Under the window's video_lock.
     struct video_frame_box *pending;
 
     /// The last committed frame. (The KMS requests using it hold their own references.)
@@ -1281,12 +1292,15 @@ static bool kms_window_push_video_layers_locked(struct window *window, struct km
         }
 
         // From now on, the newest frame is the current one.
-        if (layer->pending != NULL) {
+        pthread_mutex_lock(&window->kms.video_lock);
+        struct video_frame_box *pending = layer->pending;
+        layer->pending = NULL;
+        pthread_mutex_unlock(&window->kms.video_lock);
+        if (pending != NULL) {
             if (layer->current != NULL) {
                 video_frame_box_unref(layer->current);
             }
-            layer->current = layer->pending;
-            layer->pending = NULL;
+            layer->current = pending;
         }
 
         if (!layer->visible || !layer->has_geometry || layer->current == NULL) {
@@ -1426,32 +1440,15 @@ fail_unref_builder:
  * Commits the current flutter composition together with the newest frame of every video layer.
  * Blocks until the commit is on screen.
  */
-// TEMP diagnostics for video stalls.
-static double diag_now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
-}
-
-static int kms_window_commit_locked_impl(struct window *window);
-
-static int kms_window_commit_locked_diag(struct window *window, const char *who) {
-    double t0 = diag_now_ms();
-    int ok = kms_window_commit_locked_impl(window);
-    double dt = diag_now_ms() - t0;
-    if (dt > 50) {
-        LOG_ERROR_UNPREFIXED("[PLANE-DIAG] slow commit by %s: %.1f ms (t=%.0f)\n", who, dt, t0);
-    }
-    return ok;
-}
-
-static int kms_window_commit_locked_impl(struct window *window) {
+static int kms_window_commit_locked(struct window *window) {
     struct kms_req *req;
     bool has_video;
     int ok;
 
     // The commit below includes the newest video frames.
+    pthread_mutex_lock(&window->kms.video_lock);
     window->kms.video_dirty = false;
+    pthread_mutex_unlock(&window->kms.video_lock);
 
     req = kms_window_build_req_locked(window, true, &has_video);
     if (req == NULL) {
@@ -1494,26 +1491,41 @@ static void *video_presenter_entry(void *userdata) {
 
     pthread_setname_np(pthread_self(), "video-presenter");
 
-    window_lock(window);
+    pthread_mutex_lock(&window->kms.video_lock);
     while (true) {
         while (!window->kms.stop_video_presenter && !window->kms.video_dirty) {
-            pthread_cond_wait(&window->kms.video_presenter_cond, &window->lock);
+            pthread_cond_wait(&window->kms.video_presenter_cond, &window->kms.video_lock);
         }
 
         if (window->kms.stop_video_presenter) {
             break;
         }
 
-        kms_window_commit_locked_diag(window, "video");
+        // Producers keep queueing frames (under video_lock only) while this commit waits for the flip.
+        pthread_mutex_unlock(&window->kms.video_lock);
+        window_lock(window);
+        kms_window_commit_locked(window);
+        window_unlock(window);
+
+        // With a video playing there's always a new frame by now: without a pause this thread would take
+        // the window lock again right away, and the other threads waiting for it (flutter's rasterizer,
+        // platform tasks such as disposing a player) could wait for seconds. The next frame is due only at
+        // the next refresh anyway.
+        usleep(2000);
+
+        pthread_mutex_lock(&window->kms.video_lock);
     }
-    window_unlock(window);
+    pthread_mutex_unlock(&window->kms.video_lock);
 
     return NULL;
 }
 
-static void kms_window_mark_video_dirty_locked(struct window *window) {
+/// Wakes the video presenter. Can be called with or without the window lock, but not with video_lock held.
+static void kms_window_mark_video_dirty(struct window *window) {
+    pthread_mutex_lock(&window->kms.video_lock);
     window->kms.video_dirty = true;
     pthread_cond_signal(&window->kms.video_presenter_cond);
+    pthread_mutex_unlock(&window->kms.video_lock);
 }
 
 struct window_video_layer *window_add_video_layer(struct window *window, window_video_layer_failed_cb_t failed_cb, void *userdata) {
@@ -1545,7 +1557,9 @@ struct window_video_layer *window_add_video_layer(struct window *window, window_
     window_lock(window);
 
     if (!window->kms.has_video_presenter) {
+        pthread_mutex_lock(&window->kms.video_lock);
         window->kms.stop_video_presenter = false;
+        pthread_mutex_unlock(&window->kms.video_lock);
         ok = pthread_create(&window->kms.video_presenter, NULL, video_presenter_entry, window);
         if (ok != 0) {
             LOG_ERROR("Couldn't start the video presenter thread. pthread_create: %s\n", strerror(ok));
@@ -1556,17 +1570,29 @@ struct window_video_layer *window_add_video_layer(struct window *window, window_
         window->kms.has_video_presenter = true;
     }
 
-    list_addtail(&layer->entry, &window->kms.video_layers);
+    // z 0, below layers with a higher z already there (see window_video_layer_set_z).
+    layer->z = 0;
+    struct list_head *before = &window->kms.video_layers;
+    list_for_each_entry(struct window_video_layer, other, &window->kms.video_layers, entry) {
+        if (other->z > 0) {
+            before = &other->entry;
+            break;
+        }
+    }
+    list_addtail(&layer->entry, before);
 
     window_unlock(window);
 
     return layer;
 }
 
-static void video_layer_release_frames(struct window_video_layer *layer) {
-    if (layer->pending != NULL) {
-        video_frame_box_unref(layer->pending);
-        layer->pending = NULL;
+static void video_layer_release_frames(struct window *window, struct window_video_layer *layer) {
+    pthread_mutex_lock(&window->kms.video_lock);
+    struct video_frame_box *pending = layer->pending;
+    layer->pending = NULL;
+    pthread_mutex_unlock(&window->kms.video_lock);
+    if (pending != NULL) {
+        video_frame_box_unref(pending);
     }
     if (layer->current != NULL) {
         video_frame_box_unref(layer->current);
@@ -1581,10 +1607,10 @@ void window_remove_video_layer(struct window *window, struct window_video_layer 
     window_lock(window);
 
     list_del(&layer->entry);
-    video_layer_release_frames(layer);
+    video_layer_release_frames(window, layer);
 
     // Commit once more so the video disappears from the screen.
-    kms_window_mark_video_dirty_locked(window);
+    kms_window_mark_video_dirty(window);
 
     window_unlock(window);
 
@@ -1609,7 +1635,7 @@ void window_video_layer_set_geometry(
     layer->crop = crop;
 
     if (!layer->failed) {
-        kms_window_mark_video_dirty_locked(window);
+        kms_window_mark_video_dirty(window);
     }
 
     window_unlock(window);
@@ -1628,23 +1654,49 @@ void window_video_layer_push_frame(struct window *window, struct window_video_la
         return;
     }
 
-    window_lock(window);
+    // Only video_lock: a commit can hold the window lock until the next flip, and producers (decoder, web
+    // view) must not wait for it.
+    pthread_mutex_lock(&window->kms.video_lock);
 
     if (layer->failed) {
-        window_unlock(window);
+        pthread_mutex_unlock(&window->kms.video_lock);
         video_frame_box_unref(box);
         return;
     }
 
     // Only the newest frame is shown. If the previous one wasn't committed yet, it's dropped.
-    if (layer->pending != NULL) {
-        video_frame_box_unref(layer->pending);
-    }
+    struct video_frame_box *dropped = layer->pending;
     layer->pending = box;
+    window->kms.video_dirty = true;
+    pthread_cond_signal(&window->kms.video_presenter_cond);
 
-    kms_window_mark_video_dirty_locked(window);
+    pthread_mutex_unlock(&window->kms.video_lock);
 
+    if (dropped != NULL) {
+        video_frame_box_unref(dropped);
+    }
+}
+
+void window_video_layer_set_z(struct window *window, struct window_video_layer *layer, int z) {
+    ASSERT_NOT_NULL(window);
+    ASSERT_NOT_NULL(layer);
+
+    window_lock(window);
+    layer->z = z;
+
+    // Keep the list sorted by z (bottom-most first), in creation order among equal z.
+    list_del(&layer->entry);
+    struct list_head *before = &window->kms.video_layers;
+    list_for_each_entry(struct window_video_layer, other, &window->kms.video_layers, entry) {
+        if (other->z > z) {
+            before = &other->entry;
+            break;
+        }
+    }
+    list_addtail(&layer->entry, before);
     window_unlock(window);
+
+    kms_window_mark_video_dirty(window);
 }
 
 bool window_video_layer_has_failed(struct window *window, struct window_video_layer *layer) {
@@ -1663,8 +1715,10 @@ bool window_video_layer_has_failed(struct window *window, struct window_video_la
 static void kms_window_stop_video_presenter(struct window *window) {
     window_lock(window);
     bool running = window->kms.has_video_presenter;
+    pthread_mutex_lock(&window->kms.video_lock);
     window->kms.stop_video_presenter = true;
     pthread_cond_signal(&window->kms.video_presenter_cond);
+    pthread_mutex_unlock(&window->kms.video_lock);
     window_unlock(window);
 
     if (running) {
@@ -1674,7 +1728,7 @@ static void kms_window_stop_video_presenter(struct window *window) {
 
     list_for_each_entry_safe(struct window_video_layer, layer, &window->kms.video_layers, entry) {
         list_del(&layer->entry);
-        video_layer_release_frames(layer);
+        video_layer_release_frames(window, layer);
         free(layer);
     }
 }
@@ -1686,7 +1740,7 @@ static int kms_window_push_composition_locked(struct window *window, struct fl_l
     /// TODO: If we don't have new revisions, we don't need to scanout anything.
     fl_layer_composition_swap_ptrs(&window->composition, composition);
 
-    return kms_window_commit_locked_diag(window, "flutter");
+    return kms_window_commit_locked(window);
 }
 
 static int kms_window_push_composition(struct window *window, struct fl_layer_composition *composition) {

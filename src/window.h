@@ -227,6 +227,12 @@ void window_video_layer_set_geometry(
 void window_video_layer_push_frame(struct window *window, struct window_video_layer *layer, const struct window_video_frame *frame);
 
 /**
+ * @brief Sets the stacking order of the layer among the video layers (all of them stay below flutter):
+ * higher is on top, equal z keeps creation order. Default 0.
+ */
+void window_video_layer_set_z(struct window *window, struct window_video_layer *layer, int z);
+
+/**
  * @brief True if the video layer has failed (see @ref window_video_layer_failed_cb_t).
  */
 bool window_video_layer_has_failed(struct window *window, struct window_video_layer *layer);

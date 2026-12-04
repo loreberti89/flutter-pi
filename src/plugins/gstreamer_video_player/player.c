@@ -6,6 +6,7 @@
 
 #include <pthread.h>
 #include <stdatomic.h>
+#include <unistd.h>
 #include <time.h>
 
 #include <drm_fourcc.h>
@@ -204,6 +205,10 @@ struct gstplayer {
     struct notifier plane_fallback_notifier;
 
     GstElement *pipeline, *sink;
+
+    /// Set while the player is being destroyed: new samples are dropped, so no buffer of the decoder stays
+    /// held (see gstplayer_destroy).
+    atomic_bool stopping;
     GstBus *bus;
     sd_event_source *busfd_events;
 
@@ -1150,24 +1155,6 @@ static bool maybe_push_sample_to_plane(struct gstplayer *player, GstSample *samp
     bool consumed = false;
     int ok;
 
-    // TEMP diagnostics for video stalls.
-    {
-        static double last_ms;
-        struct timespec ts;
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        double now = ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
-        GstBuffer *b = gst_sample_get_buffer(sample);
-        if (last_ms > 0 && now - last_ms > 100) {
-            LOG_ERROR_UNPREFIXED(
-                "[PLANE-DIAG] %.0f ms since previous sample (t=%.0f, pts=%.3fs)\n",
-                now - last_ms,
-                now,
-                b != NULL && GST_BUFFER_PTS_IS_VALID(b) ? GST_BUFFER_PTS(b) / 1e9 : -1.0
-            );
-        }
-        last_ms = now;
-    }
-
     pthread_mutex_lock(&player->plane_lock);
 
     if (player->plane_layer != NULL && !atomic_load(&player->plane_failed)) {
@@ -1287,6 +1274,10 @@ static GstFlowReturn on_appsink_new_preroll(GstAppSink *appsink, void *userdata)
         GST_PLOG_ERR(player, "APPSINK", "❌ try_pull_preroll returned NULL sample!");
         return GST_FLOW_ERROR;
     }
+    if (atomic_load(&player->stopping)) {
+        gst_sample_unref(sample);
+        return GST_FLOW_OK;
+    }
 
     if (maybe_push_sample_to_plane(player, sample)) {
         gst_sample_unref(sample);
@@ -1329,6 +1320,10 @@ static GstFlowReturn on_appsink_new_sample(GstAppSink *appsink, void *userdata) 
     if (sample == NULL) {
         GST_PLOG_ERR(player, "APPSINK", "❌ on_appsink_new_sample: gst_app_sink_try_pull_sample returned NULL!");
         return GST_FLOW_ERROR;
+    }
+    if (atomic_load(&player->stopping)) {
+        gst_sample_unref(sample);
+        return GST_FLOW_OK;
     }
 
     player->sample_count++;
@@ -1708,6 +1703,7 @@ static struct gstplayer *gstplayer_new(struct flutterpi *flutterpi, const char *
     player->sync_latency = GST_CLOCK_TIME_NONE;
     player->sync_mode = false;
     player->sync_base_time = GST_CLOCK_TIME_NONE;
+    atomic_init(&player->stopping, false);
     player->has_desired_base_time = false;
     player->desired_base_time = GST_CLOCK_TIME_NONE;
     return player;
@@ -1785,6 +1781,23 @@ void gstplayer_destroy(struct gstplayer *player) {
     notifier_deinit(&player->buffering_state_notifier);
     notifier_deinit(&player->error_notifier);
     notifier_deinit(&player->eos_notifier);
+
+    // Give every buffer back to the decoder before stopping it: the Raspberry Pi firmware H.264 decoder
+    // (bcm2835-codec) waits for its outstanding buffers when it stops, times out and then hangs until a
+    // reboot ("Timeout waiting for buffers to be returned"). They're held by the video on screen (plane),
+    // by the texture (frames shown before plane mode) and by the appsink's last sample.
+    atomic_store(&player->stopping, true);
+    gstplayer_set_plane_mode(player, false);
+    if (player->sink != NULL) {
+        g_object_set(G_OBJECT(player->sink), "enable-last-sample", FALSE, NULL);
+    }
+    // A sample callback may still be running with the texture: let it finish.
+    usleep(30 * 1000);
+    texture_destroy(player->texture);
+    player->texture = NULL;
+    // The plane's frames are released after the next flip.
+    usleep(100 * 1000);
+
     maybe_deinit(player);
     // The pipeline is stopped, no more samples can arrive.
     gstplayer_set_plane_mode(player, false);
@@ -1805,7 +1818,6 @@ void gstplayer_destroy(struct gstplayer *player) {
         free(player->pipeline_description);
     }
     frame_interface_unref(player->frame_interface);
-    texture_destroy(player->texture);
     free(player);
 }
 

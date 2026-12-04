@@ -225,46 +225,6 @@ static uint32_t import_sand128(struct plane_importer *importer, GstBuffer *buffe
     return add_fb_from_dmabufs(importer, width, height, DRM_FORMAT_NV12, 2, fds, pitches, offsets, true, DRM_FORMAT_MOD_BROADCOM_SAND128);
 }
 
-static uint32_t import_linear_dmabuf(struct plane_importer *importer, GstBuffer *buffer, const GstVideoInfo *info, uint32_t fourcc) {
-    GstVideoMeta *meta = gst_buffer_get_video_meta(buffer);
-    int n_planes = GST_VIDEO_INFO_N_PLANES(info);
-    int fds[3] = { 0 };
-    uint32_t pitches[3] = { 0 }, offsets[3] = { 0 };
-
-    for (int i = 0; i < n_planes; i++) {
-        gsize offset = meta != NULL ? meta->offset[i] : GST_VIDEO_INFO_PLANE_OFFSET(info, i);
-        gint stride = meta != NULL ? meta->stride[i] : GST_VIDEO_INFO_PLANE_STRIDE(info, i);
-        guint index, length;
-        gsize skip;
-
-        if (!gst_buffer_find_memory(buffer, offset, 1, &index, &length, &skip)) {
-            return 0;
-        }
-
-        GstMemory *memory = gst_buffer_peek_memory(buffer, index);
-        if (!gst_is_dmabuf_memory(memory)) {
-            return 0;
-        }
-
-        fds[i] = gst_dmabuf_memory_get_fd(memory);
-        offsets[i] = memory->offset + skip;
-        pitches[i] = stride;
-    }
-
-    return add_fb_from_dmabufs(
-        importer,
-        GST_VIDEO_INFO_WIDTH(info),
-        GST_VIDEO_INFO_HEIGHT(info),
-        fourcc,
-        n_planes,
-        fds,
-        pitches,
-        offsets,
-        false,
-        DRM_FORMAT_MOD_LINEAR
-    );
-}
-
 static int alloc_copy_buffers(struct plane_importer *importer, const GstVideoInfo *info, uint32_t fourcc) {
     int width = GST_VIDEO_INFO_WIDTH(info), height = GST_VIDEO_INFO_HEIGHT(info);
     int n_planes = GST_VIDEO_INFO_N_PLANES(info);
@@ -450,10 +410,11 @@ int plane_importer_import(struct plane_importer *importer, GstSample *sample, st
     } else if (is_sand) {
         LOG_ERROR("SAND128 video frame is not in a dmabuf.\n");
         return ENOTSUP;
-    } else if (is_dmabuf) {
-        fb_id = import_linear_dmabuf(importer, buffer, &info, fourcc);
-        path = "linear dmabuf";
     } else {
+        // Linear frames (Raspberry Pi 4 H.264 decoder, software decoders) are copied: a decoder buffer shown
+        // directly stays held by the display, and the Pi 4 firmware H.264 decoder (bcm2835-codec) hangs
+        // when it's stopped or flushed (seek) while one of its buffers isn't back ("Timeout waiting for
+        // buffers to be returned"). The copy gives the buffer back right away.
         copy_buffer = copy_frame(importer, buffer, &info, fourcc);
         if (copy_buffer == NULL) {
             // No free buffer right now (or out of memory): skip this frame.

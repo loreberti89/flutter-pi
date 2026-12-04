@@ -639,34 +639,19 @@ get_plane_infos(GstBuffer *buffer, const GstVideoInfo *info, struct gbm_device *
             plane_infos[i].fd = ok;
         } else {
             memory = gst_buffer_peek_memory(buffer, memory_index);
-            if (gst_is_dmabuf_memory(memory)) {
-                ok = gst_dmabuf_memory_get_fd(memory);
-                if (ok < 0) {
-                    LOG_ERROR("Could not get gstreamer memory as dmabuf.\n");
-                    ok = EIO;
-                    goto fail_close_fds;
-                }
-
-                ok = dup(ok);
-                if (ok < 0) {
-                    ok = errno;
-                    LOG_ERROR("Could not dup fd. dup: %s\n", strerror(ok));
-                    goto fail_close_fds;
-                }
-
-                plane_infos[i].fd = ok;
-            } else {
-                /// TODO: When duping, duplicate all non-dmabuf memories into one
-                /// gbm buffer instead.
-                ok = dup_gst_memory_as_dmabuf(gbm_device, memory);
-                if (ok < 0) {
-                    LOG_ERROR("Could not duplicate gstreamer memory as dmabuf.\n");
-                    ok = EIO;
-                    goto fail_close_fds;
-                }
-
-                plane_infos[i].fd = ok;
+            // Always copied, decoder dmabufs too: a frame that kept the Pi 4 H.264 decoder's buffer would
+            // make the decoder hang when it's stopped or flushed (see plane.c). SAND128 frames don't come
+            // through here.
+            /// TODO: When duping, duplicate all non-dmabuf memories into one
+            /// gbm buffer instead.
+            ok = dup_gst_memory_as_dmabuf(gbm_device, memory);
+            if (ok < 0) {
+                LOG_ERROR("Could not duplicate gstreamer memory as dmabuf.\n");
+                ok = EIO;
+                goto fail_close_fds;
             }
+
+            plane_infos[i].fd = ok;
 
             offset_in_memory += memory->offset;
         }
@@ -1440,7 +1425,8 @@ format_supported:
 
     frame_interface_unlock(interface);
 
-    frame->sample = gst_sample_ref(sample);
+    // Copied frames don't need the decoder's buffer anymore: only SAND128 frames are imported directly.
+    frame->sample = is_sand128 ? gst_sample_ref(sample) : NULL;
     frame->interface = frame_interface_ref(interface);
     frame->drm_format = drm_format;
     frame->n_dmabuf_fds = n_planes;
@@ -1517,7 +1503,9 @@ void frame_destroy(struct video_frame *frame) {
         (void) ok;
     }
 
-    gst_sample_unref(frame->sample);
+    if (frame->sample != NULL) {
+        gst_sample_unref(frame->sample);
+    }
     free(frame);
 }
 

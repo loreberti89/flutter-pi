@@ -95,8 +95,6 @@ jobs:
       matrix:
         container:
           - "debian:trixie"
-          - "debian:bookworm"
-          - "debian:bullseye"
         graphics-backends:
           - vulkan-only
           - opengl-only
@@ -154,7 +152,7 @@ jobs:
             sentry-bundled-crashpad-handler: "on"
             sentry-deps: "libcurl4-openssl-dev"
 
-          - senty-plugin: "on-crashpad-unbundled"
+          - sentry-plugin: "on-crashpad-unbundled"
             sentry-plugin-enable: "on"
             sentry-backend: "crashpad"
             sentry-bundled-crashpad-handler: "off"

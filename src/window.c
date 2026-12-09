@@ -80,6 +80,12 @@ struct window {
     double pixel_ratio;
 
     /**
+     * @brief Flutter renders at the display size divided by this factor; the display hardware scales its layers up
+     * (see kms_window_new). The view and display geometry below are in the scaled down (UI) space. 1 = no scaling.
+     */
+    double ui_scale;
+
+    /**
      * @brief Whether we have physical screen dimensions and @ref width_mm and @ref height_mm contain usable values.
      *
      */
@@ -194,6 +200,17 @@ struct window {
         bool stop_video_presenter;
         pthread_t video_presenter;
         pthread_cond_t video_presenter_cond;
+
+        /// Once the video presenter runs, flutter's compositions are committed by it, together with the video
+        /// frames, instead of in a commit of their own: two threads committing in turn would each get only some of
+        /// the refreshes. pushed_composition_seq counts the pushed compositions (under the window lock),
+        /// committed_composition_seq the ones on screen (under video_lock, signalled by composition_committed_cond).
+        uint64_t pushed_composition_seq;
+        uint64_t committed_composition_seq;
+
+        /// Number of video frames pushed so far, over all layers. Under video_lock.
+        uint64_t video_frame_seq;
+        pthread_cond_t composition_committed_cond;
     } kms;
 
     /**
@@ -416,6 +433,7 @@ static int window_init(
     window->frame_scheduler = frame_scheduler_ref(scheduler);
     window->refresh_rate = refresh_rate;
     window->pixel_ratio = pixel_ratio;
+    window->ui_scale = 1.0;
     window->has_dimensions = has_dimensions;
     window->width_mm = width_mm;
     window->height_mm = height_mm;
@@ -924,6 +942,7 @@ MUST_CHECK struct window *kms_window_new(
     bool has_orientation, enum device_orientation orientation,
     bool has_explicit_dimensions, int width_mm, int height_mm,
     bool has_explicit_pixel_ratio, double pixel_ratio,
+    double ui_scale,
     bool has_forced_pixel_format, enum pixfmt forced_pixel_format,
     struct drmdev *drmdev,
     const char *desired_videomode
@@ -989,7 +1008,8 @@ MUST_CHECK struct window *kms_window_new(
         scheduler,
         has_rotation, rotation,
         has_orientation, orientation,
-        selected_mode->hdisplay, selected_mode->vdisplay,
+        // Flutter's view (and everything about its geometry) is the scaled down display.
+        (int) lround(selected_mode->hdisplay / ui_scale), (int) lround(selected_mode->vdisplay / ui_scale),
         has_dimensions, width_mm, height_mm,
         has_explicit_pixel_ratio, pixel_ratio,
         mode_get_vrefresh(selected_mode),
@@ -999,6 +1019,10 @@ MUST_CHECK struct window *kms_window_new(
     if (ok != 0) {
         free(window);
         return NULL;
+    }
+    window->ui_scale = ui_scale;
+    if (ui_scale != 1.0) {
+        LOG_DEBUG("UI rendered at %.0f x %.0f, scaled up %.2fx by the display hardware.\n", window->display_size.x, window->display_size.y, ui_scale);
     }
 
     LOG_DEBUG_UNPREFIXED(
@@ -1032,6 +1056,10 @@ MUST_CHECK struct window *kms_window_new(
     window->kms.stop_video_presenter = false;
     pthread_mutex_init(&window->kms.video_lock, NULL);
     pthread_cond_init(&window->kms.video_presenter_cond, NULL);
+    window->kms.pushed_composition_seq = 0;
+    window->kms.committed_composition_seq = 0;
+    window->kms.video_frame_seq = 0;
+    pthread_cond_init(&window->kms.composition_committed_cond, NULL);
     window->renderer_type = renderer_type;
     if (gl_renderer != NULL) {
 #ifdef HAVE_EGL_GLES2
@@ -1067,6 +1095,7 @@ fail_free_window:
 void kms_window_deinit(struct window *window) {
     kms_window_stop_video_presenter(window);
     pthread_cond_destroy(&window->kms.video_presenter_cond);
+    pthread_cond_destroy(&window->kms.composition_committed_cond);
     pthread_mutex_destroy(&window->kms.video_lock);
 
     /// TODO: Do we really need to do this?
@@ -1124,6 +1153,8 @@ void kms_window_deinit(struct window *window) {
 struct video_frame_box {
     refcount_t n_refs;
     struct window_video_frame frame;
+    /// Order of the frame among all pushed frames (see window_video_layer_animate_geometry's wait_new_frame).
+    uint64_t seq;
 };
 
 struct window_video_layer {
@@ -1140,6 +1171,18 @@ struct window_video_layer {
     bool has_geometry;
     struct aa_rect rect;
     struct aa_rect crop;
+
+    /// Geometry animation (see window_video_layer_animate_geometry): rect and crop are recomputed at each commit
+    /// while it runs. Under the window lock.
+    bool animating;
+    struct aa_rect anim_from_rect, anim_from_crop, anim_to_rect, anim_to_crop;
+    uint64_t anim_start_ns, anim_duration_ns;
+    enum window_video_layer_curve anim_curve;
+
+    /// Hidden until a frame newer than hold_after_seq is on it, then raised above the other video layers of its z
+    /// (see window_video_layer_animate_geometry's wait_new_frame). Under the window lock.
+    bool hold_until_new_frame;
+    uint64_t hold_after_seq;
 
     /// The newest frame, not committed yet. Under the window's video_lock.
     struct video_frame_box *pending;
@@ -1158,6 +1201,7 @@ static struct video_frame_box *video_frame_box_new(const struct window_video_fra
 
     box->n_refs = REFCOUNT_INIT_1;
     box->frame = *frame;
+    box->seq = 0;
     return box;
 }
 
@@ -1207,6 +1251,11 @@ static bool video_layer_get_kms_rects_locked(
 
     quad = transform_aa_rect(window->view_to_display_transform, layer->rect);
     dst = quad_get_aa_bounding_rect(quad);
+    // The view is the scaled down display (see ui_scale): the video plane keeps the display's resolution.
+    dst.offset.x *= window->ui_scale;
+    dst.offset.y *= window->ui_scale;
+    dst.size.x *= window->ui_scale;
+    dst.size.y *= window->ui_scale;
 
     // The visible part of the video, in framebuffer pixels.
     src_x = box->frame.src_x + layer->crop.offset.x * box->frame.src_w;
@@ -1277,11 +1326,77 @@ static bool video_layer_get_kms_rects_locked(
     return true;
 }
 
+static double ease(enum window_video_layer_curve curve, double t) {
+    switch (curve) {
+        case kVideoLayerCurveEaseInOutCubic: return t < 0.5 ? 4 * t * t * t : 1 - pow(-2 * t + 2, 3) / 2;
+        case kVideoLayerCurveLinear:
+        default: return t;
+    }
+}
+
+static struct aa_rect lerp_rect(struct aa_rect a, struct aa_rect b, double t) {
+    return (struct aa_rect){
+        .offset = VEC2F(a.offset.x + (b.offset.x - a.offset.x) * t, a.offset.y + (b.offset.y - a.offset.y) * t),
+        .size = VEC2F(a.size.x + (b.size.x - a.size.x) * t, a.size.y + (b.size.y - a.size.y) * t),
+    };
+}
+
+/// Sets the layer's geometry for the time @p now_ns of its animation, if it has one; ends it when it's over.
+static void video_layer_apply_animation_locked(struct window_video_layer *layer, uint64_t now_ns) {
+    double t;
+
+    if (!layer->animating) {
+        return;
+    }
+
+    if (now_ns <= layer->anim_start_ns) {
+        t = 0;
+    } else if (layer->anim_duration_ns == 0 || now_ns >= layer->anim_start_ns + layer->anim_duration_ns) {
+        t = 1;
+    } else {
+        t = (double) (now_ns - layer->anim_start_ns) / (double) layer->anim_duration_ns;
+    }
+
+    t = ease(layer->anim_curve, t);
+    layer->rect = lerp_rect(layer->anim_from_rect, layer->anim_to_rect, t);
+    layer->crop = lerp_rect(layer->anim_from_crop, layer->anim_to_crop, t);
+
+    if (now_ns >= layer->anim_start_ns + layer->anim_duration_ns) {
+        layer->animating = false;
+    }
+}
+
+/// True if a video layer is animating: the presenter keeps committing at every refresh.
+static bool kms_window_has_animating_video_layer_locked(struct window *window) {
+    list_for_each_entry(struct window_video_layer, layer, &window->kms.video_layers, entry) {
+        if (layer->animating && !layer->failed) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /**
  * Pushes all presentable video layers. Returns true if at least one was pushed.
  */
+/// Moves @p layer above the other video layers of its z.
+static void kms_window_raise_video_layer_locked(struct window *window, struct window_video_layer *layer) {
+    list_del(&layer->entry);
+    struct list_head *before = &window->kms.video_layers;
+    list_for_each_entry(struct window_video_layer, other, &window->kms.video_layers, entry) {
+        if (other->z > layer->z) {
+            before = &other->entry;
+            break;
+        }
+    }
+    list_addtail(&layer->entry, before);
+}
+
 static bool kms_window_push_video_layers_locked(struct window *window, struct kms_req_builder *builder) {
+    struct window_video_layer *revealed[4];
+    size_t n_revealed = 0;
     bool pushed_any = false;
+    uint64_t now_ns = get_monotonic_time();
     int ok;
 
     list_for_each_entry(struct window_video_layer, layer, &window->kms.video_layers, entry) {
@@ -1303,8 +1418,21 @@ static bool kms_window_push_video_layers_locked(struct window *window, struct km
             layer->current = pending;
         }
 
+        video_layer_apply_animation_locked(layer, now_ns);
+
         if (!layer->visible || !layer->has_geometry || layer->current == NULL) {
             continue;
+        }
+
+        if (layer->hold_until_new_frame) {
+            // Its last frame is from before (e.g. the end of the previous clip): not shown until a new one comes.
+            if (layer->current->seq <= layer->hold_after_seq) {
+                continue;
+            }
+            layer->hold_until_new_frame = false;
+            if (n_revealed < ARRAY_SIZE(revealed)) {
+                revealed[n_revealed++] = layer;
+            }
         }
 
         // Video planes can only be rotated by 0° or 180°.
@@ -1334,6 +1462,11 @@ static bool kms_window_push_video_layers_locked(struct window *window, struct km
         }
 
         pushed_any = true;
+    }
+
+    // From the next commit on, a revealed layer is above the layer it replaces (which can then be hidden).
+    for (size_t i = 0; i < n_revealed; i++) {
+        kms_window_raise_video_layer_locked(window, revealed[i]);
     }
 
     return pushed_any;
@@ -1371,8 +1504,21 @@ static struct kms_req *kms_window_build_req_locked(struct window *window, bool w
     if (window->composition != NULL) {
         for (size_t i = 0; i < fl_layer_composition_get_n_layers(window->composition); i++) {
             struct fl_layer *layer = fl_layer_composition_peek_layer(window->composition, i);
+            struct fl_layer_props props = layer->props;
 
-            ok = surface_present_kms(layer->surface, &layer->props, builder);
+            // Flutter rendered at the scaled down size (see ui_scale): the plane scales it up to the display.
+            if (window->ui_scale != 1.0) {
+                props.aa_rect.offset.x *= window->ui_scale;
+                props.aa_rect.offset.y *= window->ui_scale;
+                props.aa_rect.size.x *= window->ui_scale;
+                props.aa_rect.size.y *= window->ui_scale;
+                props.quad.top_left = VEC2F(props.quad.top_left.x * window->ui_scale, props.quad.top_left.y * window->ui_scale);
+                props.quad.top_right = VEC2F(props.quad.top_right.x * window->ui_scale, props.quad.top_right.y * window->ui_scale);
+                props.quad.bottom_left = VEC2F(props.quad.bottom_left.x * window->ui_scale, props.quad.bottom_left.y * window->ui_scale);
+                props.quad.bottom_right = VEC2F(props.quad.bottom_right.x * window->ui_scale, props.quad.bottom_right.y * window->ui_scale);
+            }
+
+            ok = surface_present_kms(layer->surface, &props, builder);
             if (ok != 0) {
                 LOG_ERROR("Couldn't present flutter layer on screen. surface_present_kms: %s\n", strerror(ok));
                 goto fail_unref_builder;
@@ -1445,7 +1591,8 @@ static int kms_window_commit_locked(struct window *window) {
     bool has_video;
     int ok;
 
-    // The commit below includes the newest video frames.
+    // The commit below includes the newest video frames and the newest flutter composition.
+    uint64_t composition_seq = window->kms.pushed_composition_seq;
     pthread_mutex_lock(&window->kms.video_lock);
     window->kms.video_dirty = false;
     pthread_mutex_unlock(&window->kms.video_lock);
@@ -1483,8 +1630,16 @@ static int kms_window_commit_locked(struct window *window) {
         LOG_ERROR("Could not commit frame request.\n");
     }
 
+    // Even if the commit failed: the composition won't be retried, flutter mustn't wait for it.
+    pthread_mutex_lock(&window->kms.video_lock);
+    window->kms.committed_composition_seq = composition_seq;
+    pthread_cond_broadcast(&window->kms.composition_committed_cond);
+    pthread_mutex_unlock(&window->kms.video_lock);
+
     return ok;
 }
+
+static void kms_window_mark_video_dirty(struct window *window);
 
 static void *video_presenter_entry(void *userdata) {
     struct window *window = userdata;
@@ -1505,7 +1660,13 @@ static void *video_presenter_entry(void *userdata) {
         pthread_mutex_unlock(&window->kms.video_lock);
         window_lock(window);
         kms_window_commit_locked(window);
+        // An animation moves the video at every refresh, even when there's no new frame (the commit above
+        // waited for the flip, so this runs once per refresh).
+        bool animating = kms_window_has_animating_video_layer_locked(window);
         window_unlock(window);
+        if (animating) {
+            kms_window_mark_video_dirty(window);
+        }
 
         // With a video playing there's always a new frame by now: without a pause this thread would take
         // the window lock again right away, and the other threads waiting for it (flutter's rasterizer,
@@ -1553,6 +1714,9 @@ struct window_video_layer *window_add_video_layer(struct window *window, window_
     layer->crop = (struct aa_rect){ .offset = VEC2F(0, 0), .size = VEC2F(1, 1) };
     layer->pending = NULL;
     layer->current = NULL;
+    layer->animating = false;
+    layer->hold_until_new_frame = false;
+    layer->hold_after_seq = 0;
 
     window_lock(window);
 
@@ -1633,6 +1797,50 @@ void window_video_layer_set_geometry(
     layer->has_geometry = true;
     layer->rect = rect;
     layer->crop = crop;
+    layer->animating = false;
+    layer->hold_until_new_frame = false;
+
+    if (!layer->failed) {
+        kms_window_mark_video_dirty(window);
+    }
+
+    window_unlock(window);
+}
+
+void window_video_layer_animate_geometry(
+    struct window *window,
+    struct window_video_layer *layer,
+    struct aa_rect from_rect,
+    struct aa_rect from_crop,
+    struct aa_rect to_rect,
+    struct aa_rect to_crop,
+    uint64_t start_ns,
+    uint64_t duration_ns,
+    enum window_video_layer_curve curve,
+    bool wait_new_frame
+) {
+    ASSERT_NOT_NULL(window);
+    ASSERT_NOT_NULL(layer);
+
+    window_lock(window);
+
+    if (wait_new_frame) {
+        pthread_mutex_lock(&window->kms.video_lock);
+        layer->hold_after_seq = window->kms.video_frame_seq;
+        pthread_mutex_unlock(&window->kms.video_lock);
+    }
+    layer->hold_until_new_frame = wait_new_frame;
+    layer->visible = true;
+    layer->has_geometry = true;
+    layer->animating = true;
+    layer->anim_from_rect = from_rect;
+    layer->anim_from_crop = from_crop;
+    layer->anim_to_rect = to_rect;
+    layer->anim_to_crop = to_crop;
+    layer->anim_start_ns = start_ns;
+    layer->anim_duration_ns = duration_ns;
+    layer->anim_curve = curve;
+    video_layer_apply_animation_locked(layer, get_monotonic_time());
 
     if (!layer->failed) {
         kms_window_mark_video_dirty(window);
@@ -1663,6 +1871,8 @@ void window_video_layer_push_frame(struct window *window, struct window_video_la
         video_frame_box_unref(box);
         return;
     }
+
+    box->seq = ++window->kms.video_frame_seq;
 
     // Only the newest frame is shown. If the previous one wasn't committed yet, it's dropped.
     struct video_frame_box *dropped = layer->pending;
@@ -1739,20 +1949,47 @@ static int kms_window_push_composition_locked(struct window *window, struct fl_l
 
     /// TODO: If we don't have new revisions, we don't need to scanout anything.
     fl_layer_composition_swap_ptrs(&window->composition, composition);
+    window->kms.pushed_composition_seq++;
 
     return kms_window_commit_locked(window);
 }
-
 static int kms_window_push_composition(struct window *window, struct fl_layer_composition *composition) {
+    struct timespec deadline;
+    uint64_t seq;
     int ok;
 
     window_lock(window);
 
-    ok = kms_window_push_composition_locked(window, composition);
+    if (!window->kms.has_video_presenter) {
+        ok = kms_window_push_composition_locked(window, composition);
+        window_unlock(window);
+        return ok;
+    }
 
+    // The video presenter commits it at the next refresh, with the video frames (see pushed_composition_seq).
+    fl_layer_composition_swap_ptrs(&window->composition, composition);
+    seq = ++window->kms.pushed_composition_seq;
     window_unlock(window);
 
-    return ok;
+    // Like a commit of our own, return once it's on screen: flutter paces its frames on that.
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_nsec += 200 * 1000000;
+    if (deadline.tv_nsec >= 1000000000) {
+        deadline.tv_sec += 1;
+        deadline.tv_nsec -= 1000000000;
+    }
+
+    pthread_mutex_lock(&window->kms.video_lock);
+    window->kms.video_dirty = true;
+    pthread_cond_signal(&window->kms.video_presenter_cond);
+    ok = 0;
+    while (window->kms.committed_composition_seq < seq && ok == 0) {
+        ok = pthread_cond_timedwait(&window->kms.composition_committed_cond, &window->kms.video_lock, &deadline);
+    }
+    pthread_mutex_unlock(&window->kms.video_lock);
+
+    // A timeout only means the presenter is slow: the composition is still committed with its next commit.
+    return 0;
 }
 
 static bool count_modifiers_for_pixel_format(
@@ -1810,7 +2047,7 @@ static struct render_surface *kms_window_get_render_surface_internal(struct wind
         // Flutter wants a render surface, but hasn't told us the backing store dimensions yet.
         // Just make a good guess about the dimensions.
         LOG_DEBUG("Flutter requested render surface before supplying surface dimensions.\n");
-        size = VEC2I(window->kms.mode->hdisplay, window->kms.mode->vdisplay);
+        size = vec2f_round_to_integer(window->display_size);
     }
 
     enum pixfmt pixel_format;

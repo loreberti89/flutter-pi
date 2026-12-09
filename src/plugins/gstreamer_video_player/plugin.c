@@ -1993,6 +1993,150 @@ static int on_set_plane_geometry_v2(const struct raw_std_value *arg, FlutterPlat
     return platch_respond_success_std(responsehandle, &STDNULL);
 }
 
+/// arg: {textureId: int, path: String, inMs: int, durationMs: int, exact: bool?}
+/// Appends a clip to the timeline of a timeline player (see gstplayer_timeline_add_clip).
+static int on_timeline_add_clip_v2(const struct raw_std_value *arg, FlutterPlatformMessageResponseHandle *responsehandle) {
+    const struct raw_std_value *path_value, *in_value, *duration_value, *exact_value;
+    struct gstplayer *player;
+    char *path;
+    int ok;
+
+    player = get_player_from_raw_map_arg(arg, responsehandle);
+    if (player == NULL) {
+        return 0;
+    }
+
+    path_value = raw_std_map_find_str(arg, "path");
+    if (path_value == NULL || !raw_std_value_is_string(path_value)) {
+        return platch_respond_illegal_arg_std(responsehandle, "Expected `arg['path']` to be a string.");
+    }
+
+    in_value = raw_std_map_find_str(arg, "inMs");
+    if (in_value == NULL || !raw_std_value_is_int(in_value) || raw_std_value_as_int(in_value) < 0) {
+        return platch_respond_illegal_arg_std(responsehandle, "Expected `arg['inMs']` to be a non-negative integer.");
+    }
+
+    duration_value = raw_std_map_find_str(arg, "durationMs");
+    if (duration_value == NULL || !raw_std_value_is_int(duration_value) || raw_std_value_as_int(duration_value) <= 0) {
+        return platch_respond_illegal_arg_std(responsehandle, "Expected `arg['durationMs']` to be a positive integer.");
+    }
+
+    exact_value = raw_std_map_find_str(arg, "exact");
+    if (exact_value != NULL && !raw_std_value_is_null(exact_value) && !raw_std_value_is_bool(exact_value)) {
+        return platch_respond_illegal_arg_std(responsehandle, "Expected `arg['exact']` to be null or a bool.");
+    }
+
+    path = raw_std_string_dup(path_value);
+    if (path == NULL) {
+        return platch_respond_native_error_std(responsehandle, ENOMEM);
+    }
+    ok = gstplayer_timeline_add_clip(
+        player,
+        path,
+        raw_std_value_as_int(in_value) * GST_MSECOND,
+        raw_std_value_as_int(duration_value) * GST_MSECOND,
+        exact_value != NULL && raw_std_value_is_bool(exact_value) && raw_std_value_as_bool(exact_value)
+    );
+    free(path);
+    if (ok != 0) {
+        return platch_respond_native_error_std(responsehandle, ok);
+    }
+
+    return platch_respond_success_std(responsehandle, &STDNULL);
+}
+
+/// arg: {textureId: int, fromRect, fromCrop, toRect, toCrop: [x, y, w, h], startNetNs: int?, delayMs: int?,
+///       durationMs: int, curve: int (0 linear, 1 ease-in-out cubic), waitNewFrame: bool?}
+/// Animates the plane (see gstplayer_animate_plane_geometry). The start is a time of the net clock (startNetNs), so
+/// every screen of a zone moves at the same moment, or, without one, delayMs from now.
+static int on_animate_plane_geometry_v2(const struct raw_std_value *arg, FlutterPlatformMessageResponseHandle *responsehandle) {
+    const struct raw_std_value *start_value, *delay_value, *duration_value, *curve_value, *wait_value;
+    struct aa_rect from_rect, from_crop, to_rect, to_crop;
+    struct gstplayer *player;
+    uint64_t now_ns, start_ns;
+    int64_t duration_ms, curve;
+
+    player = get_player_from_raw_map_arg(arg, responsehandle);
+    if (player == NULL) {
+        return 0;
+    }
+
+    if (!get_rect_from_map(arg, "fromRect", &from_rect) || !get_rect_from_map(arg, "fromCrop", &from_crop) ||
+        !get_rect_from_map(arg, "toRect", &to_rect) || !get_rect_from_map(arg, "toCrop", &to_crop)) {
+        return platch_respond_illegal_arg_std(responsehandle, "Expected fromRect, fromCrop, toRect, toCrop to be lists of 4 numbers.");
+    }
+
+    duration_value = raw_std_map_find_str(arg, "durationMs");
+    if (duration_value == NULL || !raw_std_value_is_int(duration_value) || raw_std_value_as_int(duration_value) < 0) {
+        return platch_respond_illegal_arg_std(responsehandle, "Expected `arg['durationMs']` to be a non-negative integer.");
+    }
+    duration_ms = raw_std_value_as_int(duration_value);
+
+    curve_value = raw_std_map_find_str(arg, "curve");
+    curve = curve_value != NULL && raw_std_value_is_int(curve_value) ? raw_std_value_as_int(curve_value) : 1;
+    wait_value = raw_std_map_find_str(arg, "waitNewFrame");
+
+    now_ns = get_monotonic_time();
+    start_value = raw_std_map_find_str(arg, "startNetNs");
+    delay_value = raw_std_map_find_str(arg, "delayMs");
+    if (start_value != NULL && raw_std_value_is_int(start_value)) {
+        GstClock *clock;
+
+        plugin_lock(&plugin);
+        clock = plugin.net_clock != NULL ? gst_object_ref(plugin.net_clock) : NULL;
+        plugin_unlock(&plugin);
+        if (clock == NULL) {
+            return platch_respond_error_std(responsehandle, "no-net-clock", "No net clock configured. Call setNetClock first.", NULL);
+        }
+
+        // Net clock time -> CLOCK_MONOTONIC.
+        int64_t until_start = raw_std_value_as_int(start_value) - (int64_t) gst_clock_get_time(clock);
+        gst_object_unref(clock);
+        start_ns = until_start > 0 ? now_ns + (uint64_t) until_start : now_ns - MIN(now_ns, (uint64_t) -until_start);
+    } else if (delay_value != NULL && raw_std_value_is_int(delay_value)) {
+        start_ns = now_ns + (uint64_t) MAX(0, raw_std_value_as_int(delay_value)) * 1000000ull;
+    } else {
+        start_ns = now_ns;
+    }
+
+    gstplayer_animate_plane_geometry(
+        player,
+        from_rect,
+        from_crop,
+        to_rect,
+        to_crop,
+        start_ns,
+        (uint64_t) duration_ms * 1000000ull,
+        (int) curve,
+        wait_value != NULL && raw_std_value_is_bool(wait_value) && raw_std_value_as_bool(wait_value)
+    );
+
+    return platch_respond_success_std(responsehandle, &STDNULL);
+}
+
+/// arg: {textureId: int, durationMs: int}. Appends a gap to the timeline of a timeline player.
+static int on_timeline_add_gap_v2(const struct raw_std_value *arg, FlutterPlatformMessageResponseHandle *responsehandle) {
+    const struct raw_std_value *duration_value;
+    struct gstplayer *player;
+    int ok;
+
+    player = get_player_from_raw_map_arg(arg, responsehandle);
+    if (player == NULL) {
+        return 0;
+    }
+
+    duration_value = raw_std_map_find_str(arg, "durationMs");
+    if (duration_value == NULL || !raw_std_value_is_int(duration_value) || raw_std_value_as_int(duration_value) <= 0) {
+        return platch_respond_illegal_arg_std(responsehandle, "Expected `arg['durationMs']` to be a positive integer.");
+    }
+
+    ok = gstplayer_timeline_add_gap(player, raw_std_value_as_int(duration_value) * GST_MSECOND);
+    if (ok != 0) {
+        return platch_respond_native_error_std(responsehandle, ok);
+    }
+    return platch_respond_success_std(responsehandle, &STDNULL);
+}
+
 static int on_receive_method_channel_v2(char *channel, struct platch_obj *object, FlutterPlatformMessageResponseHandle *responsehandle) {
     const struct raw_std_value *envelope, *method, *arg;
 
@@ -2054,6 +2198,12 @@ static int on_receive_method_channel_v2(char *channel, struct platch_obj *object
         return on_set_plane_geometry_v2(arg, responsehandle);
     } else if (raw_std_string_equals(method, "playAt")) {
         return on_play_at_v2(arg, responsehandle);
+    } else if (raw_std_string_equals(method, "timelineAddClip")) {
+        return on_timeline_add_clip_v2(arg, responsehandle);
+    } else if (raw_std_string_equals(method, "timelineAddGap")) {
+        return on_timeline_add_gap_v2(arg, responsehandle);
+    } else if (raw_std_string_equals(method, "animatePlaneGeometry")) {
+        return on_animate_plane_geometry_v2(arg, responsehandle);
     } else {
         return platch_respond_not_implemented(responsehandle);
     }

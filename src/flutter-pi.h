@@ -127,6 +127,11 @@ struct flutterpi_cmdline_args {
     bool has_pixel_ratio;
     double pixel_ratio;
 
+    /// Flutter renders at the display size divided by this factor and the display hardware scales its layer up:
+    /// much less GPU work on big displays (e.g. 2 on a 4K display: the UI is rendered at 1920x1080). Video layers
+    /// keep the display's resolution. 1 if not given.
+    double ui_scale;
+
     bool has_pixel_format;
     enum pixfmt pixel_format;
 

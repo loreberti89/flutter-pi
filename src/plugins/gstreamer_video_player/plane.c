@@ -30,8 +30,17 @@
 
 #define N_COPY_BUFFERS 4
 
+/// State of a copy buffer. Only the streaming thread takes buffers (FREE -> BUSY) and retires them; the frame release
+/// (presenter thread) gives them back.
+enum copy_buffer_state {
+    kCopyBufferFree,
+    kCopyBufferBusy,
+    /// Queued or on screen, and of an old size or format: freed when it's given back.
+    kCopyBufferRetiredBusy,
+};
+
 struct copy_buffer {
-    atomic_bool busy;
+    atomic_int state;
     uint32_t handle;
     uint32_t fb_id;
     uint8_t *map;
@@ -44,11 +53,12 @@ struct plane_importer {
     refcount_t n_refs;
     int drm_fd;
 
-    // Copy buffers for frames that are not in dmabufs. Allocated for one format & size at a time.
+    // Copy buffers for frames that are not in dmabufs. Allocated for one format & size at a time; when it changes,
+    // the old ones still in use are retired (see enum copy_buffer_state).
     bool has_copy_buffers;
     GstVideoFormat copy_format;
     int copy_width, copy_height;
-    struct copy_buffer copy_buffers[N_COPY_BUFFERS];
+    struct copy_buffer *copy_buffers[N_COPY_BUFFERS];
 
     bool logged_format;
 };
@@ -61,25 +71,38 @@ struct plane_frame {
     struct copy_buffer *copy_buffer;
 };
 
+static void free_copy_buffer(int drm_fd, struct copy_buffer *buf) {
+    if (buf->fb_id != 0) {
+        drmModeRmFB(drm_fd, buf->fb_id);
+    }
+    if (buf->map != NULL) {
+        munmap(buf->map, buf->size);
+    }
+    if (buf->handle != 0) {
+        struct drm_mode_destroy_dumb destroy = { .handle = buf->handle };
+        drmIoctl(drm_fd, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
+    }
+    free(buf);
+}
+
+/// Drops the current copy buffers: the free ones now, the ones in use when they're given back.
 static void free_copy_buffers(struct plane_importer *importer) {
     if (!importer->has_copy_buffers) {
         return;
     }
 
     for (int i = 0; i < N_COPY_BUFFERS; i++) {
-        struct copy_buffer *buf = importer->copy_buffers + i;
+        struct copy_buffer *buf = importer->copy_buffers[i];
+        importer->copy_buffers[i] = NULL;
+        if (buf == NULL) {
+            continue;
+        }
 
-        if (buf->fb_id != 0) {
-            drmModeRmFB(importer->drm_fd, buf->fb_id);
+        int expected = kCopyBufferBusy;
+        if (!atomic_compare_exchange_strong(&buf->state, &expected, kCopyBufferRetiredBusy)) {
+            // Free: nobody else can take it (only this thread takes buffers).
+            free_copy_buffer(importer->drm_fd, buf);
         }
-        if (buf->map != NULL) {
-            munmap(buf->map, buf->size);
-        }
-        if (buf->handle != 0) {
-            struct drm_mode_destroy_dumb destroy = { .handle = buf->handle };
-            drmIoctl(importer->drm_fd, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
-        }
-        memset(buf, 0, sizeof *buf);
     }
 
     importer->has_copy_buffers = false;
@@ -112,7 +135,9 @@ static void on_release_plane_frame(void *userdata) {
         drmModeRmFB(frame->importer->drm_fd, frame->fb_id);
     }
     if (frame->copy_buffer != NULL) {
-        atomic_store(&frame->copy_buffer->busy, false);
+        if (atomic_exchange(&frame->copy_buffer->state, kCopyBufferFree) == kCopyBufferRetiredBusy) {
+            free_copy_buffer(frame->importer->drm_fd, frame->copy_buffer);
+        }
     }
     if (frame->sample != NULL) {
         gst_sample_unref(frame->sample);
@@ -232,10 +257,17 @@ static int alloc_copy_buffers(struct plane_importer *importer, const GstVideoInf
 
     free_copy_buffers(importer);
 
+    importer->has_copy_buffers = true;
     for (int i = 0; i < N_COPY_BUFFERS; i++) {
-        struct copy_buffer *buf = importer->copy_buffers + i;
+        struct copy_buffer *buf = calloc(1, sizeof *buf);
         uint32_t handles[4] = { 0 }, pitches[4] = { 0 }, offsets[4] = { 0 };
         uint32_t offset = 0;
+
+        if (buf == NULL) {
+            goto fail;
+        }
+        atomic_store(&buf->state, kCopyBufferFree);
+        importer->copy_buffers[i] = buf;
 
         // 8 bits per pixel, 2x the height covers the 4:2:0 chroma planes.
         struct drm_mode_create_dumb create = { .width = luma_pitch, .height = height * 2, .bpp = 8 };
@@ -271,17 +303,14 @@ static int alloc_copy_buffers(struct plane_importer *importer, const GstVideoInf
             goto fail;
         }
 
-        atomic_store(&buf->busy, false);
     }
 
-    importer->has_copy_buffers = true;
     importer->copy_format = GST_VIDEO_INFO_FORMAT(info);
     importer->copy_width = width;
     importer->copy_height = height;
     return 0;
 
 fail:
-    importer->has_copy_buffers = true;
     free_copy_buffers(importer);
     return EIO;
 }
@@ -292,13 +321,12 @@ static struct copy_buffer *copy_frame(struct plane_importer *importer, GstBuffer
 
     if (!importer->has_copy_buffers || importer->copy_format != GST_VIDEO_INFO_FORMAT(info) ||
         importer->copy_width != GST_VIDEO_INFO_WIDTH(info) || importer->copy_height != GST_VIDEO_INFO_HEIGHT(info)) {
-        // The old buffers might still be on screen, wait until all of them are released.
+        // New size or format (e.g. the next clip of a timeline): new buffers right away. The old ones still on
+        // screen are freed once replaced (waiting for them would never end: the last frame stays on screen until
+        // a new one replaces it).
         if (importer->has_copy_buffers) {
-            for (int i = 0; i < N_COPY_BUFFERS; i++) {
-                if (atomic_load(&importer->copy_buffers[i].busy)) {
-                    return NULL;
-                }
-            }
+            LOG_ERROR_UNPREFIXED("[PLANE] copied video frames now %dx%d %s\n", GST_VIDEO_INFO_WIDTH(info), GST_VIDEO_INFO_HEIGHT(info),
+                gst_video_format_to_string(GST_VIDEO_INFO_FORMAT(info)));
         }
         if (alloc_copy_buffers(importer, info, fourcc) != 0) {
             return NULL;
@@ -306,9 +334,9 @@ static struct copy_buffer *copy_frame(struct plane_importer *importer, GstBuffer
     }
 
     for (int i = 0; i < N_COPY_BUFFERS; i++) {
-        bool expected = false;
-        if (atomic_compare_exchange_strong(&importer->copy_buffers[i].busy, &expected, true)) {
-            buf = importer->copy_buffers + i;
+        int expected = kCopyBufferFree;
+        if (atomic_compare_exchange_strong(&importer->copy_buffers[i]->state, &expected, kCopyBufferBusy)) {
+            buf = importer->copy_buffers[i];
             break;
         }
     }
@@ -318,7 +346,7 @@ static struct copy_buffer *copy_frame(struct plane_importer *importer, GstBuffer
     }
 
     if (!gst_video_frame_map(&vframe, info, buffer, GST_MAP_READ)) {
-        atomic_store(&buf->busy, false);
+        atomic_store(&buf->state, kCopyBufferFree);
         return NULL;
     }
 
@@ -442,7 +470,7 @@ int plane_importer_import(struct plane_importer *importer, GstSample *sample, st
     frame = malloc(sizeof *frame);
     if (frame == NULL) {
         if (copy_buffer != NULL) {
-            atomic_store(&copy_buffer->busy, false);
+            atomic_store(&copy_buffer->state, kCopyBufferFree);
         } else {
             drmModeRmFB(importer->drm_fd, fb_id);
         }

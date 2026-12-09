@@ -12,6 +12,7 @@
 #include <drm_fourcc.h>
 #include <gst/allocators/gstdmabuf.h>
 #include <gst/app/gstappsink.h>
+#include <gst/app/gstappsrc.h>
 #include <gst/gst.h>
 #include <gst/gstmemory.h>
 #include <gst/gstpad.h>
@@ -27,6 +28,7 @@
 #include "util/collection.h"
 #include "util/logging.h"
 #include "window.h"
+#include "timeline_feeder.h"
 
 #ifdef DEBUG
     #define DEBUG_TRACE_BEGIN(player, name) trace_begin(player, name)
@@ -244,6 +246,12 @@ struct gstplayer {
      */
     bool has_desired_base_time;
     GstClockTime desired_base_time;
+
+    /**
+     * @brief Feeds the clips of a timeline into the pipeline's appsrc named "timeline", if it has one
+     * (see @ref gstplayer_timeline_add_clip). NULL otherwise.
+     */
+    struct timeline_feeder *timeline;
 };
 
 bool gstplayer_is_live(struct gstplayer *player) {
@@ -1253,6 +1261,37 @@ void gstplayer_set_plane_geometry(struct gstplayer *player, bool visible, struct
     pthread_mutex_unlock(&player->plane_lock);
 }
 
+void gstplayer_animate_plane_geometry(
+    struct gstplayer *player,
+    struct aa_rect from_rect,
+    struct aa_rect from_crop,
+    struct aa_rect to_rect,
+    struct aa_rect to_crop,
+    uint64_t start_ns,
+    uint64_t duration_ns,
+    int curve,
+    bool wait_new_frame
+) {
+    ASSERT_NOT_NULL(player);
+
+    pthread_mutex_lock(&player->plane_lock);
+    if (player->plane_layer != NULL) {
+        window_video_layer_animate_geometry(
+            player->plane_window,
+            player->plane_layer,
+            from_rect,
+            from_crop,
+            to_rect,
+            to_crop,
+            start_ns,
+            duration_ns,
+            (enum window_video_layer_curve) curve,
+            wait_new_frame
+        );
+    }
+    pthread_mutex_unlock(&player->plane_lock);
+}
+
 struct notifier *gstplayer_get_plane_fallback_notifier(struct gstplayer *player) {
     return &player->plane_fallback_notifier;
 }
@@ -1523,6 +1562,38 @@ static int init(struct gstplayer *player, bool force_sw_decoders) {
         src = NULL;
     }
 
+    // Timeline pipeline: an appsrc named "timeline" (byte-stream caps of its codec) fed clip by clip.
+    GstElement *timeline_src = gst_bin_get_by_name(GST_BIN(pipeline), "timeline");
+    if (timeline_src != NULL) {
+        GstCaps *timeline_caps = NULL;
+        const char *parser = NULL;
+
+        if (GST_IS_APP_SRC(timeline_src)) {
+            g_object_get(timeline_src, "caps", &timeline_caps, NULL);
+        }
+        if (timeline_caps != NULL && gst_caps_get_size(timeline_caps) > 0) {
+            const char *media_type = gst_structure_get_name(gst_caps_get_structure(timeline_caps, 0));
+            parser = strcmp(media_type, "video/x-h265") == 0 ? "h265parse" :
+                     strcmp(media_type, "video/x-h264") == 0 ? "h264parse" :
+                                                               NULL;
+        }
+        if (parser != NULL) {
+            player->timeline = timeline_feeder_new(timeline_src, parser, player->texture_id);
+            GST_PLOG(player, "INIT", "Timeline pipeline (%s)", parser);
+        } else {
+            GST_PLOG_ERR(player, "INIT", "The \"timeline\" element must be an appsrc with H.264 or H.265 caps");
+        }
+        if (timeline_caps != NULL) {
+            gst_caps_unref(timeline_caps);
+        }
+        gst_object_unref(timeline_src);
+        if (player->timeline == NULL) {
+            ok = EINVAL;
+            gst_object_unref(pad);
+            goto fail_unref_sink;
+        }
+    }
+
     bus = gst_pipeline_get_bus(GST_PIPELINE(pipeline));
 
     gst_bus_get_pollfd(bus, &fd);
@@ -1578,6 +1649,10 @@ static void maybe_deinit(struct gstplayer *player) {
         gst_object_unref(GST_OBJECT(player->bus));
         player->bus = NULL;
     }
+    if (player->timeline != NULL) {
+        // Stopping the pipeline unblocks a push the feeder is waiting in.
+        timeline_feeder_stop(player->timeline);
+    }
     if (player->pipeline != NULL) {
         GST_PLOG(player, "LIFECYCLE", "Setting pipeline to READY and NULL...");
         gst_element_set_state(GST_ELEMENT(player->pipeline), GST_STATE_READY);
@@ -1585,6 +1660,10 @@ static void maybe_deinit(struct gstplayer *player) {
         gst_object_unref(GST_OBJECT(player->pipeline));
         player->pipeline = NULL;
         GST_PLOG(player, "LIFECYCLE", "Pipeline unref completed.");
+    }
+    if (player->timeline != NULL) {
+        timeline_feeder_destroy(player->timeline);
+        player->timeline = NULL;
     }
 }
 
@@ -1701,6 +1780,7 @@ static struct gstplayer *gstplayer_new(struct flutterpi *flutterpi, const char *
     player->async_position_query_count = 0;
     player->sync_clock = NULL;
     player->sync_latency = GST_CLOCK_TIME_NONE;
+    player->timeline = NULL;
     player->sync_mode = false;
     player->sync_base_time = GST_CLOCK_TIME_NONE;
     atomic_init(&player->stopping, false);
@@ -2088,6 +2168,26 @@ int gstplayer_play_at(struct gstplayer *player, int64_t base_time_ns, int64_t po
         player->has_desired_base_time = false;
     }
     return ok;
+}
+
+int gstplayer_timeline_add_clip(struct gstplayer *player, const char *path, int64_t in_ns, int64_t duration_ns, bool exact) {
+    ASSERT_NOT_NULL(player);
+
+    if (player->timeline == NULL) {
+        GST_PLOG_ERR(player, "TIMELINE", "gstplayer_timeline_add_clip called on a player without a timeline");
+        return ENOTSUP;
+    }
+    return timeline_feeder_add_clip(player->timeline, path, in_ns, duration_ns, exact);
+}
+
+int gstplayer_timeline_add_gap(struct gstplayer *player, int64_t duration_ns) {
+    ASSERT_NOT_NULL(player);
+
+    if (player->timeline == NULL) {
+        GST_PLOG_ERR(player, "TIMELINE", "gstplayer_timeline_add_gap called on a player without a timeline");
+        return ENOTSUP;
+    }
+    return timeline_feeder_add_gap(player->timeline, duration_ns);
 }
 
 struct notifier *gstplayer_get_video_info_notifier(struct gstplayer *player) {

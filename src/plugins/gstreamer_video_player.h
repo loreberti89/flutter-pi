@@ -192,6 +192,17 @@ void gstplayer_set_sync_clock(struct gstplayer *player, struct _GstClock *clock,
 ///     @returns 0 on success, errno-style error code if an error ocurred.
 int gstplayer_play_at(struct gstplayer *player, int64_t base_time_ns, int64_t position_ms);
 
+/// For a timeline pipeline (an appsrc named "timeline" with H.264 or H.265 byte-stream caps, followed by the parser
+/// and the decoder): appends @p duration_ns of the video file @p path from @p in_ns (should be a keyframe) right
+/// after the previous clip. The clips play back to back in the same decoder. The timeline (from 0) is the pipeline's
+/// running time and position: start it with @ref gstplayer_play_at without a position.
+/// @p exact: start exactly at @p in_ns instead of the keyframe before it (for the first clip, see timeline_feeder.h).
+/// Returns ENOTSUP if the player has no timeline.
+int gstplayer_timeline_add_clip(struct gstplayer *player, const char *path, int64_t in_ns, int64_t duration_ns, bool exact);
+
+/// For a timeline pipeline: appends @p duration_ns without video after the previous clip (see timeline_feeder.h).
+int gstplayer_timeline_add_gap(struct gstplayer *player, int64_t duration_ns);
+
 /// @brief Get the value notifier for the video info.
 ///
 /// Gets notified with a value of type `struct video_info*` when the video info changes.
@@ -227,6 +238,21 @@ int gstplayer_set_plane_mode(struct gstplayer *player, bool enabled);
 /// @param rect The video area in physical pixels of the flutter view.
 /// @param crop The visible part of the video, as fractions of its size (0..1).
 void gstplayer_set_plane_geometry(struct gstplayer *player, bool visible, struct aa_rect rect, struct aa_rect crop);
+
+/// Moves the plane from one geometry to another, computed at every refresh by the window (smooth whatever flutter's
+/// frame rate). @p start_ns is CLOCK_MONOTONIC. @p curve: 0 linear, 1 ease-in-out cubic. The plane becomes visible,
+/// with @p wait_new_frame only once a new frame is on it (see window_video_layer_animate_geometry).
+void gstplayer_animate_plane_geometry(
+    struct gstplayer *player,
+    struct aa_rect from_rect,
+    struct aa_rect from_crop,
+    struct aa_rect to_rect,
+    struct aa_rect to_crop,
+    uint64_t start_ns,
+    uint64_t duration_ns,
+    int curve,
+    bool wait_new_frame
+);
 
 /// @brief Notified (on an internal gstreamer thread) when plane mode stopped working and the
 /// player went back to the texture.

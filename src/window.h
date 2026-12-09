@@ -64,6 +64,7 @@ struct window *kms_window_new(
     bool has_orientation, enum device_orientation orientation,
     bool has_explicit_dimensions, int width_mm, int height_mm,
     bool has_explicit_pixel_ratio, double pixel_ratio,
+    double ui_scale,
     bool has_forced_pixel_format, enum pixfmt forced_pixel_format,
     struct drmdev *drmdev,
     const char *desired_videomode
@@ -218,6 +219,36 @@ void window_video_layer_set_geometry(
     bool visible,
     struct aa_rect rect,
     struct aa_rect crop
+);
+
+/// Easing of a video layer animation (see @ref window_video_layer_animate_geometry).
+enum window_video_layer_curve {
+    kVideoLayerCurveLinear = 0,
+    kVideoLayerCurveEaseInOutCubic = 1,
+};
+
+/**
+ * @brief Moves the video from one geometry to another over time, computed for every commit (refresh) by the
+ * window itself, so the movement is smooth whatever flutter's frame rate. Before @p start_ns the video is at
+ * @p from_rect, after @p start_ns + @p duration_ns at @p to_rect (and stays there). The layer becomes visible.
+ * A later @ref window_video_layer_set_geometry or animation replaces it.
+ *
+ * @param start_ns Start time, CLOCK_MONOTONIC (see get_monotonic_time).
+ * @param wait_new_frame Keep the layer hidden until a frame pushed after this call is on it, then raise it above the
+ *        other video layers of its z. For a video that comes back after a pause (e.g. another player showed in the
+ *        meantime): its last frame is from before and mustn't flash on screen.
+ */
+void window_video_layer_animate_geometry(
+    struct window *window,
+    struct window_video_layer *layer,
+    struct aa_rect from_rect,
+    struct aa_rect from_crop,
+    struct aa_rect to_rect,
+    struct aa_rect to_crop,
+    uint64_t start_ns,
+    uint64_t duration_ns,
+    enum window_video_layer_curve curve,
+    bool wait_new_frame
 );
 
 /**

@@ -130,6 +130,12 @@ OPTIONS:\n\
   --pixel-ratio <ratio>     Override the Flutter device-pixel-ratio. The ratio\n\
                             must be a finite number greater than zero.\n\
 \n\
+  --ui-scale <factor>       Render the Flutter UI at the display size divided by\n\
+                            <factor> (at least 1) and let the display hardware\n\
+                            scale it up. Video planes keep the full resolution.\n\
+                            For example 2 on a 4K display renders the UI at\n\
+                            1920x1080, with a quarter of the GPU work.\n\
+\n\
   --pixelformat <format>     Selects the pixel format to use for the framebuffers.\n\
                              If this is not specified, a good pixel format will\n\
                              be selected automatically.\n\
@@ -1788,7 +1794,7 @@ static int on_user_input_open(const char *path, int flags, void *userdata) {
         UNREACHABLE();
 #endif
     } else {
-        ok = open(path, flags);
+        ok = open(path, flags | O_CLOEXEC);
         if (ok < 0) {
             ok = errno;
             LOG_ERROR("Couldn't open evdev device. open: %s\n", strerror(ok));
@@ -1895,6 +1901,7 @@ bool flutterpi_parse_cmdline_args(int argc, char **argv, struct flutterpi_cmdlin
         { "rotation", required_argument, NULL, 'r' },
         { "dimensions", required_argument, NULL, 'd' },
         { "pixel-ratio", required_argument, NULL, 'P' },
+        { "ui-scale", required_argument, NULL, 'U' },
         { "help", no_argument, 0, 'h' },
         { "pixelformat", required_argument, NULL, 'p' },
         { "vulkan", no_argument, &vulkan_int, true },
@@ -1910,6 +1917,7 @@ bool flutterpi_parse_cmdline_args(int argc, char **argv, struct flutterpi_cmdlin
     result_out->has_rotation = false;
     result_out->has_physical_dimensions = false;
     result_out->has_pixel_ratio = false;
+    result_out->ui_scale = 1.0;
     result_out->has_pixel_format = false;
     result_out->has_runtime_mode = false;
     result_out->has_drm_fd = false;
@@ -1998,6 +2006,18 @@ bool flutterpi_parse_cmdline_args(int argc, char **argv, struct flutterpi_cmdlin
                 }
 
                 result_out->has_pixel_ratio = true;
+                break;
+            }
+
+            case 'U': {
+                char *end;
+
+                errno = 0;
+                result_out->ui_scale = strtod(optarg, &end);
+                if (errno != 0 || end == optarg || *end != '\0' || !isfinite(result_out->ui_scale) || result_out->ui_scale < 1.0) {
+                    LOG_ERROR("ERROR: Invalid argument for --ui-scale passed. Expected a finite number of at least 1.\n");
+                    return false;
+                }
                 break;
             }
 
@@ -2107,7 +2127,9 @@ static int on_drmdev_open(const char *path, int flags, void **fd_metadata_out, v
     ASSERT_EQUALS(userdata, NULL);
 #endif
 
-    ok = open(path, flags);
+    // O_CLOEXEC: a child process (e.g. a helper the app starts) must not inherit the DRM device. It would keep
+    // the DRM master after flutter-pi exits, and the next flutter-pi couldn't show anything.
+    ok = open(path, flags | O_CLOEXEC);
     if (ok < 0) {
         LOG_ERROR("Couldn't open DRM device. open: %s\n", strerror(errno));
         return -1;
@@ -2607,6 +2629,7 @@ struct flutterpi *flutterpi_new_from_args(int argc, char **argv) {
             cmd_args.has_orientation, cmd_args.orientation,
             cmd_args.has_physical_dimensions, cmd_args.physical_dimensions.x, cmd_args.physical_dimensions.y,
             cmd_args.has_pixel_ratio, cmd_args.pixel_ratio,
+            cmd_args.ui_scale,
             cmd_args.has_pixel_format, cmd_args.pixel_format,
             drmdev,
             desired_videomode

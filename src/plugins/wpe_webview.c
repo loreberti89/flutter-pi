@@ -12,17 +12,24 @@
  * All WebKit/WPE calls and all buffer bookkeeping happen on that thread.
  *
  * Method channel "flutter-pi/wpeWebView" (standard method codec):
- *   create {url, width, height, scale} -> {viewId, textureId}
+ *   create {url, width, height, scale, interactive?, ephemeral?, allowedDomains?} -> {viewId, textureId}
  *       width/height: CSS viewport size; scale: device pixels per CSS pixel. The buffer is capped to
  *       MAX_PIXELS and zoomed by an integer factor above 1, so the page keeps its CSS layout.
  *   loadUrl {viewId, url}, reload {viewId}, dispose {viewId}
+ *   goBack {viewId}, goForward {viewId}, stopLoading {viewId}
+ *   setAllowedDomains {viewId, domains}, clearSession {viewId}
+ *   dispatchTouch {viewId, type, pointer, x, y}, dispatchPointer {viewId, type, button, x, y}
+ *   dispatchScroll {viewId, x, y, dx, dy}, commitText {viewId, text}, sendKey {viewId, key}
  *   setPlaneMode {viewId, enabled} -> bool (false: plane not available, use the texture)
  *   setGeometry {viewId, visible, rect: [x, y, w, h], crop: [x, y, w, h]}
  *       rect in physical pixels of the flutter view, crop as fractions of the page.
  * Events, as method calls on "flutter-pi/wpeWebView/events": planeFallback {viewId}, loadFailed {viewId, error},
- * loaded {viewId} (a load finished without errors).
+ * loaded {viewId}, navigationState {viewId, url, title, canGoBack, canGoForward, isLoading},
+ * loadProgress {viewId, progress}, urlBlocked {viewId, url}, downloadIntercepted {viewId, url},
+ * imeShow {viewId, purpose}, imeHide {viewId}.
  */
 #define _GNU_SOURCE
+#include <ctype.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <math.h>
@@ -34,7 +41,9 @@
 
 #include <drm_fourcc.h>
 #include <gbm.h>
+#include <linux/input-event-codes.h>
 #include <xf86drmMode.h>
+#include <xkbcommon/xkbcommon-keysyms.h>
 
 #include <wpe/fdo.h>
 #include <wpe/wpebackend-fdo-version.h>
@@ -59,9 +68,10 @@
 /// Pages are rendered with at most this many pixels (Full HD) and scaled up by the display: rendering
 /// bigger pages saturates the Raspberry Pi 4 GPU.
 #define MAX_PIXELS (1920 * 1080)
-
+#define MAX_TOUCH_POINTS 10
 
 struct view;
+struct _DsmindImContext;
 
 /// A buffer of the dmabuf pool. Lives until the pool destroyed it and it isn't shown anymore.
 struct entry {
@@ -86,19 +96,31 @@ struct view {
     // Only touched on the WebKit thread.
     struct wpe_view_backend_dmabuf_pool_fdo *pool;
     struct wpe_view_backend_dmabuf_pool_fdo *pool_to_destroy;
+    struct wpe_view_backend *backend;
     GPtrArray *entries;  // every live entry of this view
     WebKitWebView *web_view;
+    struct _DsmindImContext *im_context;
     int width, height;  // buffer size in pixels
     double zoom;
+    bool interactive;
+    bool ephemeral;
     bool awaiting_frame_complete;
     int64_t last_frame_complete_us;
     bool load_failed;
     guint frame_complete_timeout;
     bool destroyed;
+    struct {
+        bool active;
+        int32_t id;
+        int32_t x;
+        int32_t y;
+    } touches[MAX_TOUCH_POINTS];
 
     // Shared between threads, under lock.
     pthread_mutex_t lock;
     char *url;
+    char **allowed_domains;
+    size_t n_allowed_domains;
     struct window *window;
     struct window_video_layer *layer;
     struct texture *texture;
@@ -129,9 +151,20 @@ static struct {
     int64_t next_id;
 } plugin;
 
+static void free_allowed_domains(char **domains, size_t n_domains) {
+    if (domains == NULL) {
+        return;
+    }
+    for (size_t i = 0; i < n_domains; i++) {
+        free(domains[i]);
+    }
+    free(domains);
+}
+
 static void view_destroy(struct view *view) {
     pthread_mutex_destroy(&view->lock);
     free(view->url);
+    free_allowed_domains(view->allowed_domains, view->n_allowed_domains);
     free(view);
 }
 
@@ -203,6 +236,9 @@ static bool make_gl_current(void) {
 }
 
 static void send_event_on_platform_thread(const char *method, int64_t view_id, const char *error);
+static void send_str_event_on_platform_thread(const char *method, int64_t view_id, const char *key, const char *value);
+static void send_double_event_on_platform_thread(const char *method, int64_t view_id, const char *key, double value);
+static void send_nav_state_on_platform_thread(struct view *view);
 
 static void entry_free(struct entry *entry) {
     if (entry->texture != 0 || entry->image != EGL_NO_IMAGE_KHR) {
@@ -461,6 +497,182 @@ static const struct wpe_view_backend_dmabuf_pool_fdo_client pool_client = {
     .commit_entry = on_commit_entry,
 };
 
+// ---------------------------------------------------------------------------------------------------------
+// Custom Input Method Context (virtual keyboard integration)
+// ---------------------------------------------------------------------------------------------------------
+
+G_DECLARE_FINAL_TYPE(DsmindImContext, dsmind_im_context, DSMIND, IM_CONTEXT, WebKitInputMethodContext)
+
+struct _DsmindImContext {
+    WebKitInputMethodContext parent_instance;
+    struct view *view;
+};
+
+G_DEFINE_TYPE(DsmindImContext, dsmind_im_context, WEBKIT_TYPE_INPUT_METHOD_CONTEXT)
+
+static const char *input_purpose_to_string(WebKitInputPurpose purpose) {
+    switch (purpose) {
+        case WEBKIT_INPUT_PURPOSE_DIGITS:
+        case WEBKIT_INPUT_PURPOSE_NUMBER:
+            return "number";
+        case WEBKIT_INPUT_PURPOSE_PHONE:
+            return "phone";
+        case WEBKIT_INPUT_PURPOSE_URL:
+            return "url";
+        case WEBKIT_INPUT_PURPOSE_EMAIL:
+            return "email";
+        case WEBKIT_INPUT_PURPOSE_PASSWORD:
+            return "password";
+        default:
+            return "text";
+    }
+}
+
+static void dsmind_im_context_notify_focus_in(WebKitInputMethodContext *context) {
+    DsmindImContext *self = DSMIND_IM_CONTEXT(context);
+    struct view *view = self->view;
+    if (view == NULL || view->destroyed || view->web_view == NULL) {
+        return;
+    }
+
+    WebKitInputPurpose purpose = webkit_input_method_context_get_input_purpose(context);
+    send_str_event_on_platform_thread("imeShow", view->id, "purpose", input_purpose_to_string(purpose));
+
+    // Scroll focused input into center so the bottom overlay virtual keyboard does not cover it.
+    webkit_web_view_evaluate_javascript(
+        view->web_view,
+        "if(document.activeElement&&document.activeElement.scrollIntoView){"
+        "setTimeout(function(){if(document.activeElement)document.activeElement.scrollIntoView({behavior:'smooth',block:'center'});},80);"
+        "}",
+        -1,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        NULL
+    );
+}
+
+static void dsmind_im_context_notify_focus_out(WebKitInputMethodContext *context) {
+    DsmindImContext *self = DSMIND_IM_CONTEXT(context);
+    struct view *view = self->view;
+    if (view == NULL || view->destroyed) {
+        return;
+    }
+    send_event_on_platform_thread("imeHide", view->id, NULL);
+}
+
+static void dsmind_im_context_init(DsmindImContext *self) {
+    self->view = NULL;
+}
+
+static void dsmind_im_context_class_init(DsmindImContextClass *klass) {
+    WebKitInputMethodContextClass *im_class = WEBKIT_INPUT_METHOD_CONTEXT_CLASS(klass);
+    im_class->notify_focus_in = dsmind_im_context_notify_focus_in;
+    im_class->notify_focus_out = dsmind_im_context_notify_focus_out;
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Domain Whitelist & Kiosk Policy Helpers
+// ---------------------------------------------------------------------------------------------------------
+
+static bool is_private_or_local_host(const char *host) {
+    if (host == NULL || host[0] == '\0') {
+        return true;
+    }
+    if (strcasecmp(host, "localhost") == 0 || strcasecmp(host, "ip6-localhost") == 0) {
+        return true;
+    }
+    size_t len = strlen(host);
+    if (len >= 6 && strcasecmp(host + len - 6, ".local") == 0) {
+        return true;
+    }
+    if (strcmp(host, "::1") == 0 || strncasecmp(host, "fe80:", 5) == 0 || strncasecmp(host, "fc", 2) == 0 || strncasecmp(host, "fd", 2) == 0) {
+        return true;
+    }
+    unsigned int a, b, c, d;
+    if (sscanf(host, "%u.%u.%u.%u", &a, &b, &c, &d) == 4) {
+        if (a == 127 || a == 10 || a == 0) {
+            return true;
+        }
+        if (a == 192 && b == 168) {
+            return true;
+        }
+        if (a == 172 && b >= 16 && b <= 31) {
+            return true;
+        }
+        if (a == 169 && b == 254) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool host_matches_pattern(const char *host, const char *pattern) {
+    if (host == NULL || pattern == NULL || pattern[0] == '\0') {
+        return false;
+    }
+    const char *domain = pattern;
+    if (strncmp(domain, "*.", 2) == 0) {
+        domain += 2;
+    }
+    if (strcasecmp(host, domain) == 0) {
+        return true;
+    }
+    size_t hlen = strlen(host);
+    size_t dlen = strlen(domain);
+    if (hlen > dlen + 1 && host[hlen - dlen - 1] == '.' && strcasecmp(host + hlen - dlen, domain) == 0) {
+        return true;
+    }
+    return false;
+}
+
+static bool is_uri_allowed(struct view *view, const char *uri, bool strict_domain) {
+    if (uri == NULL || uri[0] == '\0') {
+        return false;
+    }
+    if (strcmp(uri, "about:blank") == 0) {
+        return true;
+    }
+
+    GUri *parsed = g_uri_parse(uri, G_URI_FLAGS_NONE, NULL);
+    if (parsed == NULL) {
+        return false;
+    }
+
+    const char *scheme = g_uri_get_scheme(parsed);
+    const char *host = g_uri_get_host(parsed);
+    bool valid_scheme = scheme != NULL && (strcasecmp(scheme, "http") == 0 || strcasecmp(scheme, "https") == 0);
+    if (!valid_scheme || host == NULL || host[0] == '\0') {
+        g_uri_unref(parsed);
+        return false;
+    }
+
+    bool explicit_match = false;
+    bool has_whitelist = false;
+    pthread_mutex_lock(&view->lock);
+    has_whitelist = view->n_allowed_domains > 0;
+    for (size_t i = 0; i < view->n_allowed_domains; i++) {
+        if (host_matches_pattern(host, view->allowed_domains[i])) {
+            explicit_match = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&view->lock);
+
+    bool allowed = false;
+    if (explicit_match) {
+        allowed = true;
+    } else if (is_private_or_local_host(host)) {
+        allowed = false;
+    } else if (!strict_domain || !has_whitelist) {
+        allowed = true;
+    }
+
+    g_uri_unref(parsed);
+    return allowed;
+}
+
 static gboolean on_load_failed(WebKitWebView *web_view, WebKitLoadEvent event, gchar *uri, GError *error, gpointer userdata) {
     struct view *view = userdata;
     (void) web_view;
@@ -469,6 +681,9 @@ static gboolean on_load_failed(WebKitWebView *web_view, WebKitLoadEvent event, g
     LOG_ERROR("WPE: couldn't load %s: %s\n", uri, error->message);
     view->load_failed = true;
     send_event_on_platform_thread("loadFailed", view->id, error->message);
+    if (view->interactive) {
+        send_nav_state_on_platform_thread(view);
+    }
     return FALSE;
 }
 
@@ -481,6 +696,127 @@ static void on_load_changed(WebKitWebView *web_view, WebKitLoadEvent event, gpoi
     } else if (event == WEBKIT_LOAD_FINISHED && !view->load_failed) {
         send_event_on_platform_thread("loaded", view->id, NULL);
     }
+    if (view->interactive) {
+        send_nav_state_on_platform_thread(view);
+    }
+}
+
+static void on_uri_or_title_changed(GObject *object, GParamSpec *pspec, gpointer userdata) {
+    struct view *view = userdata;
+    (void) object;
+    (void) pspec;
+    if (view->destroyed || view->web_view == NULL) {
+        return;
+    }
+
+    const char *uri = webkit_web_view_get_uri(view->web_view);
+    if (view->interactive && uri != NULL && !is_uri_allowed(view, uri, true)) {
+        webkit_web_view_stop_loading(view->web_view);
+        send_str_event_on_platform_thread("urlBlocked", view->id, "url", uri);
+        if (webkit_web_view_can_go_back(view->web_view)) {
+            webkit_web_view_go_back(view->web_view);
+        }
+        return;
+    }
+    send_nav_state_on_platform_thread(view);
+}
+
+static void on_load_progress_changed(GObject *object, GParamSpec *pspec, gpointer userdata) {
+    struct view *view = userdata;
+    (void) object;
+    (void) pspec;
+    if (view->destroyed || view->web_view == NULL) {
+        return;
+    }
+    double progress = webkit_web_view_get_estimated_load_progress(view->web_view);
+    send_double_event_on_platform_thread("loadProgress", view->id, "progress", progress);
+}
+
+static gboolean on_decide_policy(WebKitWebView *web_view, WebKitPolicyDecision *decision, WebKitPolicyDecisionType type, gpointer userdata) {
+    struct view *view = userdata;
+
+    if (type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {
+        WebKitNavigationPolicyDecision *nav_decision = WEBKIT_NAVIGATION_POLICY_DECISION(decision);
+        WebKitNavigationAction *action = webkit_navigation_policy_decision_get_navigation_action(nav_decision);
+        WebKitURIRequest *request = action != NULL ? webkit_navigation_action_get_request(action) : NULL;
+        const char *uri = request != NULL ? webkit_uri_request_get_uri(request) : NULL;
+        webkit_policy_decision_ignore(decision);
+        if (uri != NULL && is_uri_allowed(view, uri, true)) {
+            webkit_web_view_load_uri(web_view, uri);
+        } else if (uri != NULL) {
+            send_str_event_on_platform_thread("urlBlocked", view->id, "url", uri);
+        }
+        return TRUE;
+    }
+
+    if (type == WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION) {
+        WebKitNavigationPolicyDecision *nav_decision = WEBKIT_NAVIGATION_POLICY_DECISION(decision);
+        WebKitNavigationAction *action = webkit_navigation_policy_decision_get_navigation_action(nav_decision);
+        WebKitURIRequest *request = action != NULL ? webkit_navigation_action_get_request(action) : NULL;
+        const char *uri = request != NULL ? webkit_uri_request_get_uri(request) : NULL;
+        WebKitNavigationType nav_type = action != NULL ? webkit_navigation_action_get_navigation_type(action) : WEBKIT_NAVIGATION_TYPE_OTHER;
+        bool strict = (nav_type == WEBKIT_NAVIGATION_TYPE_LINK_CLICKED) ||
+                      (nav_type == WEBKIT_NAVIGATION_TYPE_FORM_SUBMITTED) ||
+                      (action != NULL && webkit_navigation_action_is_user_gesture(action));
+
+        if (!is_uri_allowed(view, uri, strict)) {
+            webkit_policy_decision_ignore(decision);
+            if (strict && uri != NULL) {
+                send_str_event_on_platform_thread("urlBlocked", view->id, "url", uri);
+            }
+            return TRUE;
+        }
+        return FALSE;
+    }
+
+    if (type == WEBKIT_POLICY_DECISION_TYPE_RESPONSE) {
+        WebKitResponsePolicyDecision *resp = WEBKIT_RESPONSE_POLICY_DECISION(decision);
+        if (!webkit_response_policy_decision_is_mime_type_supported(resp)) {
+            WebKitURIRequest *request = webkit_response_policy_decision_get_request(resp);
+            const char *uri = request != NULL ? webkit_uri_request_get_uri(request) : NULL;
+            webkit_policy_decision_ignore(decision);
+            if (uri != NULL) {
+                send_str_event_on_platform_thread("downloadIntercepted", view->id, "url", uri);
+            }
+            return TRUE;
+        }
+    }
+
+    return FALSE;
+}
+
+static WebKitWebView *on_create_popup(WebKitWebView *web_view, WebKitNavigationAction *action, gpointer userdata) {
+    struct view *view = userdata;
+    (void) web_view;
+    WebKitURIRequest *request = action != NULL ? webkit_navigation_action_get_request(action) : NULL;
+    const char *uri = request != NULL ? webkit_uri_request_get_uri(request) : NULL;
+    if (uri != NULL && is_uri_allowed(view, uri, true)) {
+        webkit_web_view_load_uri(view->web_view, uri);
+    } else if (uri != NULL) {
+        send_str_event_on_platform_thread("urlBlocked", view->id, "url", uri);
+    }
+    return NULL;
+}
+
+static gboolean on_run_file_chooser(WebKitWebView *web_view, WebKitFileChooserRequest *request, gpointer userdata) {
+    (void) web_view;
+    (void) request;
+    (void) userdata;
+    return TRUE;
+}
+
+static gboolean on_script_dialog(WebKitWebView *web_view, WebKitScriptDialog *dialog, gpointer userdata) {
+    (void) web_view;
+    (void) dialog;
+    (void) userdata;
+    return TRUE;
+}
+
+static gboolean on_permission_request(WebKitWebView *web_view, WebKitPermissionRequest *request, gpointer userdata) {
+    (void) web_view;
+    (void) userdata;
+    webkit_permission_request_deny(request);
+    return TRUE;
 }
 
 static gboolean reload_after_crash(gpointer userdata) {
@@ -545,6 +881,7 @@ static gboolean create_on_webkit_thread(gpointer userdata) {
         return G_SOURCE_REMOVE;
     }
     backend = wpe_view_backend_dmabuf_pool_fdo_get_view_backend(view->pool);
+    view->backend = backend;
     wpe_view_backend_add_activity_state(
         backend,
         wpe_view_activity_state_visible | wpe_view_activity_state_focused | wpe_view_activity_state_in_window
@@ -556,12 +893,27 @@ static gboolean create_on_webkit_thread(gpointer userdata) {
         "enable-developer-extras",
         FALSE,
         "enable-page-cache",
-        FALSE,
+        view->interactive ? TRUE : FALSE,
         "media-playback-requires-user-gesture",
         FALSE,
+        "enable-smooth-scrolling",
+        TRUE,
         NULL
     );
-    view->web_view = WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW, "backend", wk_backend, "settings", settings, NULL));
+
+    if (view->ephemeral) {
+        WebKitNetworkSession *session = webkit_network_session_new_ephemeral();
+        view->web_view = WEBKIT_WEB_VIEW(g_object_new(
+            WEBKIT_TYPE_WEB_VIEW,
+            "backend", wk_backend,
+            "settings", settings,
+            "network-session", session,
+            NULL
+        ));
+        g_object_unref(session);
+    } else {
+        view->web_view = WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW, "backend", wk_backend, "settings", settings, NULL));
+    }
     g_object_unref(settings);
 
     // Black instead of transparent while the page loads.
@@ -572,6 +924,21 @@ static gboolean create_on_webkit_thread(gpointer userdata) {
     g_signal_connect(view->web_view, "load-failed", G_CALLBACK(on_load_failed), view);
     g_signal_connect(view->web_view, "load-changed", G_CALLBACK(on_load_changed), view);
     g_signal_connect(view->web_view, "web-process-terminated", G_CALLBACK(on_web_process_terminated), view);
+
+    if (view->interactive) {
+        view->im_context = g_object_new(dsmind_im_context_get_type(), NULL);
+        view->im_context->view = view;
+        webkit_web_view_set_input_method_context(view->web_view, WEBKIT_INPUT_METHOD_CONTEXT(view->im_context));
+
+        g_signal_connect(view->web_view, "decide-policy", G_CALLBACK(on_decide_policy), view);
+        g_signal_connect(view->web_view, "create", G_CALLBACK(on_create_popup), view);
+        g_signal_connect(view->web_view, "notify::uri", G_CALLBACK(on_uri_or_title_changed), view);
+        g_signal_connect(view->web_view, "notify::title", G_CALLBACK(on_uri_or_title_changed), view);
+        g_signal_connect(view->web_view, "notify::estimated-load-progress", G_CALLBACK(on_load_progress_changed), view);
+        g_signal_connect(view->web_view, "run-file-chooser", G_CALLBACK(on_run_file_chooser), view);
+        g_signal_connect(view->web_view, "script-dialog", G_CALLBACK(on_script_dialog), view);
+        g_signal_connect(view->web_view, "permission-request", G_CALLBACK(on_permission_request), view);
+    }
 
     char *url = view_dup_url(view);
     if (url != NULL) {
@@ -608,6 +975,265 @@ static gboolean reload_on_webkit_thread(gpointer userdata) {
     return G_SOURCE_REMOVE;
 }
 
+static gboolean go_back_on_webkit_thread(gpointer userdata) {
+    struct view *view = userdata;
+    if (!view->destroyed && view->web_view != NULL && webkit_web_view_can_go_back(view->web_view)) {
+        webkit_web_view_go_back(view->web_view);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean go_forward_on_webkit_thread(gpointer userdata) {
+    struct view *view = userdata;
+    if (!view->destroyed && view->web_view != NULL && webkit_web_view_can_go_forward(view->web_view)) {
+        webkit_web_view_go_forward(view->web_view);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean stop_loading_on_webkit_thread(gpointer userdata) {
+    struct view *view = userdata;
+    if (!view->destroyed && view->web_view != NULL) {
+        webkit_web_view_stop_loading(view->web_view);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean clear_session_on_webkit_thread(gpointer userdata) {
+    struct view *view = userdata;
+    if (!view->destroyed && view->web_view != NULL) {
+        WebKitNetworkSession *ns = webkit_web_view_get_network_session(view->web_view);
+        if (ns != NULL) {
+            WebKitWebsiteDataManager *mgr = webkit_network_session_get_website_data_manager(ns);
+            if (mgr != NULL) {
+                webkit_website_data_manager_clear(mgr, WEBKIT_WEBSITE_DATA_ALL, 0, NULL, NULL, NULL);
+            }
+        }
+    }
+    return G_SOURCE_REMOVE;
+}
+
+struct touch_task {
+    struct view *view;
+    enum wpe_input_touch_event_type type;
+    int32_t id;
+    double fx;
+    double fy;
+    uint32_t time_ms;
+};
+
+static void touch_task_free(gpointer userdata) {
+    struct touch_task *task = userdata;
+    view_unref(task->view);
+    free(task);
+}
+
+static gboolean dispatch_touch_on_webkit_thread(gpointer userdata) {
+    struct touch_task *task = userdata;
+    struct view *view = task->view;
+    if (view->destroyed || view->backend == NULL) {
+        return G_SOURCE_REMOVE;
+    }
+
+    int32_t bx = (int32_t) lround(task->fx * (double) view->width);
+    int32_t by = (int32_t) lround(task->fy * (double) view->height);
+    bx = CLAMP(bx, 0, MAX(0, view->width - 1));
+    by = CLAMP(by, 0, MAX(0, view->height - 1));
+
+    int slot_idx = -1;
+    for (int i = 0; i < MAX_TOUCH_POINTS; i++) {
+        if (view->touches[i].active && view->touches[i].id == task->id) {
+            slot_idx = i;
+            break;
+        }
+    }
+    if (slot_idx < 0) {
+        if (task->type != wpe_input_touch_event_type_down) {
+            return G_SOURCE_REMOVE;
+        }
+        for (int i = 0; i < MAX_TOUCH_POINTS; i++) {
+            if (!view->touches[i].active) {
+                slot_idx = i;
+                break;
+            }
+        }
+        if (slot_idx < 0) {
+            return G_SOURCE_REMOVE;
+        }
+    }
+
+    view->touches[slot_idx].active = true;
+    view->touches[slot_idx].id = task->id;
+    view->touches[slot_idx].x = bx;
+    view->touches[slot_idx].y = by;
+
+    struct wpe_input_touch_event_raw points[MAX_TOUCH_POINTS];
+    uint64_t n_points = 0;
+    for (int i = 0; i < MAX_TOUCH_POINTS; i++) {
+        if (!view->touches[i].active) {
+            continue;
+        }
+        points[n_points++] = (struct wpe_input_touch_event_raw){
+            .type = (i == slot_idx) ? task->type : wpe_input_touch_event_type_null,
+            .time = task->time_ms,
+            .id = view->touches[i].id,
+            .x = view->touches[i].x,
+            .y = view->touches[i].y,
+        };
+    }
+
+    struct wpe_input_touch_event ev = {
+        .touchpoints = points,
+        .touchpoints_length = n_points,
+        .type = task->type,
+        .id = task->id,
+        .time = task->time_ms,
+        .modifiers = 0,
+    };
+    wpe_view_backend_dispatch_touch_event(view->backend, &ev);
+
+    if (task->type == wpe_input_touch_event_type_up) {
+        view->touches[slot_idx].active = false;
+    }
+    return G_SOURCE_REMOVE;
+}
+
+struct pointer_task {
+    struct view *view;
+    enum wpe_input_pointer_event_type type;
+    uint32_t button;
+    uint32_t state;
+    double fx;
+    double fy;
+    uint32_t time_ms;
+};
+
+static void pointer_task_free(gpointer userdata) {
+    struct pointer_task *task = userdata;
+    view_unref(task->view);
+    free(task);
+}
+
+static gboolean dispatch_pointer_on_webkit_thread(gpointer userdata) {
+    struct pointer_task *task = userdata;
+    struct view *view = task->view;
+    if (view->destroyed || view->backend == NULL) {
+        return G_SOURCE_REMOVE;
+    }
+
+    int bx = CLAMP((int) lround(task->fx * (double) view->width), 0, MAX(0, view->width - 1));
+    int by = CLAMP((int) lround(task->fy * (double) view->height), 0, MAX(0, view->height - 1));
+
+    struct wpe_input_pointer_event ev = {
+        .type = task->type,
+        .time = task->time_ms,
+        .x = bx,
+        .y = by,
+        .button = task->button,
+        .state = task->state,
+        .modifiers = 0,
+    };
+    wpe_view_backend_dispatch_pointer_event(view->backend, &ev);
+    return G_SOURCE_REMOVE;
+}
+
+struct scroll_task {
+    struct view *view;
+    double fx;
+    double fy;
+    double dx;
+    double dy;
+    uint32_t time_ms;
+};
+
+static void scroll_task_free(gpointer userdata) {
+    struct scroll_task *task = userdata;
+    view_unref(task->view);
+    free(task);
+}
+
+static gboolean dispatch_scroll_on_webkit_thread(gpointer userdata) {
+    struct scroll_task *task = userdata;
+    struct view *view = task->view;
+    if (view->destroyed || view->backend == NULL) {
+        return G_SOURCE_REMOVE;
+    }
+
+    int bx = CLAMP((int) lround(task->fx * (double) view->width), 0, MAX(0, view->width - 1));
+    int by = CLAMP((int) lround(task->fy * (double) view->height), 0, MAX(0, view->height - 1));
+
+    struct wpe_input_axis_2d_event ev = {
+        .base = {
+            .type = wpe_input_axis_event_type_motion_smooth | wpe_input_axis_event_type_mask_2d,
+            .time = task->time_ms,
+            .x = bx,
+            .y = by,
+            .axis = 0,
+            .value = 0,
+            .modifiers = 0,
+        },
+        .x_axis = -task->dx * view->zoom,
+        .y_axis = -task->dy * view->zoom,
+    };
+    wpe_view_backend_dispatch_axis_event(view->backend, &ev.base);
+    return G_SOURCE_REMOVE;
+}
+
+struct text_task {
+    struct view *view;
+    char *text;
+};
+
+static void text_task_free(gpointer userdata) {
+    struct text_task *task = userdata;
+    view_unref(task->view);
+    free(task->text);
+    free(task);
+}
+
+static gboolean commit_text_on_webkit_thread(gpointer userdata) {
+    struct text_task *task = userdata;
+    struct view *view = task->view;
+    if (!view->destroyed && view->im_context != NULL && task->text != NULL) {
+        g_signal_emit_by_name(view->im_context, "committed", task->text);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+struct key_task {
+    struct view *view;
+    uint32_t key_code;
+    uint32_t hardware_key_code;
+    uint32_t time_ms;
+};
+
+static void key_task_free(gpointer userdata) {
+    struct key_task *task = userdata;
+    view_unref(task->view);
+    free(task);
+}
+
+static gboolean send_key_on_webkit_thread(gpointer userdata) {
+    struct key_task *task = userdata;
+    struct view *view = task->view;
+    if (view->destroyed || view->backend == NULL) {
+        return G_SOURCE_REMOVE;
+    }
+
+    struct wpe_input_keyboard_event press = {
+        .time = task->time_ms,
+        .key_code = task->key_code,
+        .hardware_key_code = task->hardware_key_code,
+        .pressed = true,
+        .modifiers = 0,
+    };
+    struct wpe_input_keyboard_event release = press;
+    release.pressed = false;
+    wpe_view_backend_dispatch_keyboard_event(view->backend, &press);
+    wpe_view_backend_dispatch_keyboard_event(view->backend, &release);
+    return G_SOURCE_REMOVE;
+}
+
 static gboolean destroy_on_webkit_thread(gpointer userdata) {
     struct view *view = userdata;
 
@@ -616,15 +1242,23 @@ static gboolean destroy_on_webkit_thread(gpointer userdata) {
         g_source_remove(view->frame_complete_timeout);
         view->frame_complete_timeout = 0;
     }
+    if (view->im_context != NULL) {
+        view->im_context->view = NULL;
+    }
     if (view->web_view != NULL) {
         // Dropping the last reference isn't enough: WebKit keeps the web view (and so the web process, ~200 MB,
         // and the pool buffers in CMA) alive. Terminate the web process first, without the crash handler
         // reloading it, then release the view, which destroys the backend, the pool and its entries.
         g_signal_handlers_disconnect_by_data(view->web_view, view);
+        if (view->im_context != NULL) {
+            webkit_web_view_set_input_method_context(view->web_view, NULL);
+        }
         webkit_web_view_terminate_web_process(view->web_view);
         g_object_unref(view->web_view);
         view->web_view = NULL;
     }
+    g_clear_object(&view->im_context);
+    view->backend = NULL;
 
     // WebKit doesn't reliably destroy the pool (and its entries) even then: free the buffers ourselves. The
     // pool entry objects are detached from them; if the pool destroys them later, on_destroy_entry finds no
@@ -652,29 +1286,86 @@ static gboolean destroy_on_webkit_thread(gpointer userdata) {
 // Platform thread
 // ---------------------------------------------------------------------------------------------------------
 
+enum event_kind {
+    EVENT_BASIC,
+    EVENT_STR,
+    EVENT_DOUBLE,
+    EVENT_NAV_STATE,
+};
+
 struct event {
+    enum event_kind kind;
     char method[32];
     int64_t view_id;
-    char *error;
+    char *str_key;
+    char *str_val;
+    double dbl_val;
+    char *nav_url;
+    char *nav_title;
+    bool can_go_back;
+    bool can_go_forward;
+    bool is_loading;
 };
 
 static int send_event(void *userdata) {
     struct event *event = userdata;
 
-    if (event->error != NULL) {
+    if (event->kind == EVENT_STR && event->str_key != NULL && event->str_val != NULL) {
         platch_call_std(
             EVENTS_CHANNEL,
             event->method,
-            &STDMAP2(STDSTRING("viewId"), STDINT64(event->view_id), STDSTRING("error"), STDSTRING(event->error)),
+            &STDMAP2(STDSTRING("viewId"), STDINT64(event->view_id), STDSTRING(event->str_key), STDSTRING(event->str_val)),
+            NULL,
+            NULL
+        );
+    } else if (event->kind == EVENT_DOUBLE && event->str_key != NULL) {
+        platch_call_std(
+            EVENTS_CHANNEL,
+            event->method,
+            &STDMAP2(STDSTRING("viewId"), STDINT64(event->view_id), STDSTRING(event->str_key), STDFLOAT64(event->dbl_val)),
+            NULL,
+            NULL
+        );
+    } else if (event->kind == EVENT_NAV_STATE) {
+        platch_call_std(
+            EVENTS_CHANNEL,
+            event->method,
+            &STDMAP6(
+                STDSTRING("viewId"),
+                STDINT64(event->view_id),
+                STDSTRING("url"),
+                STDSTRING(event->nav_url != NULL ? event->nav_url : ""),
+                STDSTRING("title"),
+                STDSTRING(event->nav_title != NULL ? event->nav_title : ""),
+                STDSTRING("canGoBack"),
+                STDBOOL(event->can_go_back),
+                STDSTRING("canGoForward"),
+                STDBOOL(event->can_go_forward),
+                STDSTRING("isLoading"),
+                STDBOOL(event->is_loading)
+            ),
             NULL,
             NULL
         );
     } else {
         platch_call_std(EVENTS_CHANNEL, event->method, &STDMAP1(STDSTRING("viewId"), STDINT64(event->view_id)), NULL, NULL);
     }
-    free(event->error);
+    free(event->str_key);
+    free(event->str_val);
+    free(event->nav_url);
+    free(event->nav_title);
     free(event);
     return 0;
+}
+
+static void post_event(struct event *event) {
+    if (flutterpi_post_platform_task(send_event, event) != 0) {
+        free(event->str_key);
+        free(event->str_val);
+        free(event->nav_url);
+        free(event->nav_title);
+        free(event);
+    }
 }
 
 static void send_event_on_platform_thread(const char *method, int64_t view_id, const char *error) {
@@ -684,11 +1375,61 @@ static void send_event_on_platform_thread(const char *method, int64_t view_id, c
     }
     strncpy(event->method, method, sizeof event->method - 1);
     event->view_id = view_id;
-    event->error = error != NULL ? strdup(error) : NULL;
-    if (flutterpi_post_platform_task(send_event, event) != 0) {
-        free(event->error);
-        free(event);
+    if (error != NULL) {
+        event->kind = EVENT_STR;
+        event->str_key = strdup("error");
+        event->str_val = strdup(error);
+    } else {
+        event->kind = EVENT_BASIC;
     }
+    post_event(event);
+}
+
+static void send_str_event_on_platform_thread(const char *method, int64_t view_id, const char *key, const char *value) {
+    struct event *event = calloc(1, sizeof *event);
+    if (event == NULL) {
+        return;
+    }
+    event->kind = EVENT_STR;
+    strncpy(event->method, method, sizeof event->method - 1);
+    event->view_id = view_id;
+    event->str_key = strdup(key);
+    event->str_val = strdup(value != NULL ? value : "");
+    post_event(event);
+}
+
+static void send_double_event_on_platform_thread(const char *method, int64_t view_id, const char *key, double value) {
+    struct event *event = calloc(1, sizeof *event);
+    if (event == NULL) {
+        return;
+    }
+    event->kind = EVENT_DOUBLE;
+    strncpy(event->method, method, sizeof event->method - 1);
+    event->view_id = view_id;
+    event->str_key = strdup(key);
+    event->dbl_val = value;
+    post_event(event);
+}
+
+static void send_nav_state_on_platform_thread(struct view *view) {
+    if (view->destroyed || view->web_view == NULL) {
+        return;
+    }
+    struct event *event = calloc(1, sizeof *event);
+    if (event == NULL) {
+        return;
+    }
+    const char *uri = webkit_web_view_get_uri(view->web_view);
+    const char *title = webkit_web_view_get_title(view->web_view);
+    event->kind = EVENT_NAV_STATE;
+    strncpy(event->method, "navigationState", sizeof event->method - 1);
+    event->view_id = view->id;
+    event->nav_url = strdup(uri != NULL ? uri : "");
+    event->nav_title = strdup(title != NULL ? title : "");
+    event->can_go_back = webkit_web_view_can_go_back(view->web_view);
+    event->can_go_forward = webkit_web_view_can_go_forward(view->web_view);
+    event->is_loading = webkit_web_view_is_loading(view->web_view);
+    post_event(event);
 }
 
 /// Called with the window locked: must not call into the window.
@@ -788,6 +1529,49 @@ static bool ensure_gl_setup(void) {
     return plugin.egl_context != EGL_NO_CONTEXT;
 }
 
+static bool get_bool_arg(const struct raw_std_value *map, const char *key, bool fallback) {
+    const struct raw_std_value *value = raw_std_map_find_str(map, key);
+    if (value != NULL && raw_std_value_is_bool(value)) {
+        return raw_std_value_as_bool(value);
+    }
+    return fallback;
+}
+
+static void parse_allowed_domains_arg(const struct raw_std_value *arg, const char *key, char ***out_domains, size_t *out_count) {
+    const struct raw_std_value *list = raw_std_map_find_str(arg, key);
+    if (list == NULL || !raw_std_value_is_list(list)) {
+        *out_domains = NULL;
+        *out_count = 0;
+        return;
+    }
+    size_t size = raw_std_list_get_size(list);
+    if (size == 0) {
+        *out_domains = NULL;
+        *out_count = 0;
+        return;
+    }
+    char **domains = calloc(size, sizeof *domains);
+    if (domains == NULL) {
+        *out_domains = NULL;
+        *out_count = 0;
+        return;
+    }
+    size_t count = 0;
+    for (size_t i = 0; i < size; i++) {
+        const struct raw_std_value *item = raw_std_list_get_nth_element(list, i);
+        if (item != NULL && raw_std_value_is_string(item)) {
+            char *s = raw_std_string_dup(item);
+            if (s != NULL && s[0] != '\0') {
+                domains[count++] = s;
+            } else {
+                free(s);
+            }
+        }
+    }
+    *out_domains = domains;
+    *out_count = count;
+}
+
 static int on_create(const struct raw_std_value *arg, FlutterPlatformMessageResponseHandle *responsehandle) {
     struct view *view, **views;
     double width, height, scale;
@@ -797,6 +1581,8 @@ static int on_create(const struct raw_std_value *arg, FlutterPlatformMessageResp
         height < 1) {
         return platch_respond_illegal_arg_std(responsehandle, "Expected `arg['width']` and `arg['height']` to be positive numbers.");
     }
+    bool interactive = get_bool_arg(arg, "interactive", false);
+    bool ephemeral = get_bool_arg(arg, "ephemeral", false);
     if (!get_number(arg, "scale", &scale) || scale <= 0) {
         scale = 1.0;
     }
@@ -836,9 +1622,12 @@ static int on_create(const struct raw_std_value *arg, FlutterPlatformMessageResp
     view->width = MAX(1, (int) lround(width * scale));
     view->height = MAX(1, (int) lround(height * scale));
     view->zoom = (double) view->width / width;
+    view->interactive = interactive;
+    view->ephemeral = ephemeral;
     view->url = url;
     view->window = flutterpi_get_main_window(plugin.flutterpi);
     pthread_mutex_init(&view->lock, NULL);
+    parse_allowed_domains_arg(arg, "allowedDomains", &view->allowed_domains, &view->n_allowed_domains);
 
     view->texture = flutterpi_create_texture(plugin.flutterpi);
     if (view->texture == NULL) {
@@ -975,6 +1764,234 @@ static int on_dispose(const struct raw_std_value *arg, FlutterPlatformMessageRes
     return platch_respond_success_std(responsehandle, &STDNULL);
 }
 
+static int on_go_back(const struct raw_std_value *arg, FlutterPlatformMessageResponseHandle *responsehandle) {
+    struct view *view = get_view_arg(arg, responsehandle);
+    if (view == NULL) {
+        return 0;
+    }
+    run_on_webkit_thread(view, go_back_on_webkit_thread);
+    return platch_respond_success_std(responsehandle, &STDNULL);
+}
+
+static int on_go_forward(const struct raw_std_value *arg, FlutterPlatformMessageResponseHandle *responsehandle) {
+    struct view *view = get_view_arg(arg, responsehandle);
+    if (view == NULL) {
+        return 0;
+    }
+    run_on_webkit_thread(view, go_forward_on_webkit_thread);
+    return platch_respond_success_std(responsehandle, &STDNULL);
+}
+
+static int on_stop_loading(const struct raw_std_value *arg, FlutterPlatformMessageResponseHandle *responsehandle) {
+    struct view *view = get_view_arg(arg, responsehandle);
+    if (view == NULL) {
+        return 0;
+    }
+    run_on_webkit_thread(view, stop_loading_on_webkit_thread);
+    return platch_respond_success_std(responsehandle, &STDNULL);
+}
+
+static int on_set_allowed_domains(const struct raw_std_value *arg, FlutterPlatformMessageResponseHandle *responsehandle) {
+    struct view *view = get_view_arg(arg, responsehandle);
+    if (view == NULL) {
+        return 0;
+    }
+    char **new_domains = NULL;
+    size_t new_count = 0;
+    parse_allowed_domains_arg(arg, "domains", &new_domains, &new_count);
+
+    pthread_mutex_lock(&view->lock);
+    char **old_domains = view->allowed_domains;
+    size_t old_count = view->n_allowed_domains;
+    view->allowed_domains = new_domains;
+    view->n_allowed_domains = new_count;
+    pthread_mutex_unlock(&view->lock);
+    free_allowed_domains(old_domains, old_count);
+    return platch_respond_success_std(responsehandle, &STDNULL);
+}
+
+static int on_clear_session(const struct raw_std_value *arg, FlutterPlatformMessageResponseHandle *responsehandle) {
+    struct view *view = get_view_arg(arg, responsehandle);
+    if (view == NULL) {
+        return 0;
+    }
+    run_on_webkit_thread(view, clear_session_on_webkit_thread);
+    return platch_respond_success_std(responsehandle, &STDNULL);
+}
+
+static int on_dispatch_touch(const struct raw_std_value *arg, FlutterPlatformMessageResponseHandle *responsehandle) {
+    struct view *view = get_view_arg(arg, responsehandle);
+    if (view == NULL) {
+        return 0;
+    }
+    const struct raw_std_value *type_val = raw_std_map_find_str(arg, "type");
+    double pointer_d = 0, x = 0, y = 0;
+    if (type_val == NULL || !raw_std_value_is_string(type_val) || !get_number(arg, "pointer", &pointer_d) ||
+        !get_number(arg, "x", &x) || !get_number(arg, "y", &y)) {
+        return platch_respond_illegal_arg_std(responsehandle, "Expected `type`, `pointer`, `x`, `y`.");
+    }
+
+    enum wpe_input_touch_event_type touch_type;
+    if (raw_std_string_equals(type_val, "down")) {
+        touch_type = wpe_input_touch_event_type_down;
+    } else if (raw_std_string_equals(type_val, "move")) {
+        touch_type = wpe_input_touch_event_type_motion;
+    } else if (raw_std_string_equals(type_val, "up")) {
+        touch_type = wpe_input_touch_event_type_up;
+    } else {
+        return platch_respond_illegal_arg_std(responsehandle, "Invalid touch `type`.");
+    }
+
+    struct touch_task *task = calloc(1, sizeof *task);
+    if (task == NULL) {
+        return platch_respond_native_error_std(responsehandle, ENOMEM);
+    }
+    task->view = view_ref(view);
+    task->type = touch_type;
+    task->id = (int32_t) lround(pointer_d);
+    task->fx = x;
+    task->fy = y;
+    task->time_ms = (uint32_t) (g_get_monotonic_time() / 1000);
+    g_main_context_invoke_full(plugin.context, G_PRIORITY_DEFAULT, dispatch_touch_on_webkit_thread, task, touch_task_free);
+    return platch_respond_success_std(responsehandle, &STDNULL);
+}
+
+static int on_dispatch_pointer(const struct raw_std_value *arg, FlutterPlatformMessageResponseHandle *responsehandle) {
+    struct view *view = get_view_arg(arg, responsehandle);
+    if (view == NULL) {
+        return 0;
+    }
+    const struct raw_std_value *type_val = raw_std_map_find_str(arg, "type");
+    double button_d = 1, x = 0, y = 0;
+    if (type_val == NULL || !raw_std_value_is_string(type_val) || !get_number(arg, "x", &x) || !get_number(arg, "y", &y)) {
+        return platch_respond_illegal_arg_std(responsehandle, "Expected `type`, `x`, `y`.");
+    }
+    get_number(arg, "button", &button_d);
+
+    enum wpe_input_pointer_event_type ptr_type;
+    uint32_t state = 0;
+    if (raw_std_string_equals(type_val, "move")) {
+        ptr_type = wpe_input_pointer_event_type_motion;
+    } else if (raw_std_string_equals(type_val, "down")) {
+        ptr_type = wpe_input_pointer_event_type_button;
+        state = 1;
+    } else if (raw_std_string_equals(type_val, "up")) {
+        ptr_type = wpe_input_pointer_event_type_button;
+        state = 0;
+    } else {
+        return platch_respond_illegal_arg_std(responsehandle, "Invalid pointer `type`.");
+    }
+
+    struct pointer_task *task = calloc(1, sizeof *task);
+    if (task == NULL) {
+        return platch_respond_native_error_std(responsehandle, ENOMEM);
+    }
+    task->view = view_ref(view);
+    task->type = ptr_type;
+    task->button = (uint32_t) lround(button_d);
+    task->state = state;
+    task->fx = x;
+    task->fy = y;
+    task->time_ms = (uint32_t) (g_get_monotonic_time() / 1000);
+    g_main_context_invoke_full(plugin.context, G_PRIORITY_DEFAULT, dispatch_pointer_on_webkit_thread, task, pointer_task_free);
+    return platch_respond_success_std(responsehandle, &STDNULL);
+}
+
+static int on_dispatch_scroll(const struct raw_std_value *arg, FlutterPlatformMessageResponseHandle *responsehandle) {
+    struct view *view = get_view_arg(arg, responsehandle);
+    if (view == NULL) {
+        return 0;
+    }
+    double x = 0, y = 0, dx = 0, dy = 0;
+    if (!get_number(arg, "x", &x) || !get_number(arg, "y", &y) || !get_number(arg, "dx", &dx) || !get_number(arg, "dy", &dy)) {
+        return platch_respond_illegal_arg_std(responsehandle, "Expected `x`, `y`, `dx`, `dy`.");
+    }
+
+    struct scroll_task *task = calloc(1, sizeof *task);
+    if (task == NULL) {
+        return platch_respond_native_error_std(responsehandle, ENOMEM);
+    }
+    task->view = view_ref(view);
+    task->fx = x;
+    task->fy = y;
+    task->dx = dx;
+    task->dy = dy;
+    task->time_ms = (uint32_t) (g_get_monotonic_time() / 1000);
+    g_main_context_invoke_full(plugin.context, G_PRIORITY_DEFAULT, dispatch_scroll_on_webkit_thread, task, scroll_task_free);
+    return platch_respond_success_std(responsehandle, &STDNULL);
+}
+
+static int on_commit_text(const struct raw_std_value *arg, FlutterPlatformMessageResponseHandle *responsehandle) {
+    struct view *view = get_view_arg(arg, responsehandle);
+    if (view == NULL) {
+        return 0;
+    }
+    const struct raw_std_value *text_val = raw_std_map_find_str(arg, "text");
+    if (text_val == NULL || !raw_std_value_is_string(text_val)) {
+        return platch_respond_illegal_arg_std(responsehandle, "Expected `arg['text']` to be a string.");
+    }
+    struct text_task *task = calloc(1, sizeof *task);
+    if (task == NULL) {
+        return platch_respond_native_error_std(responsehandle, ENOMEM);
+    }
+    task->view = view_ref(view);
+    task->text = raw_std_string_dup(text_val);
+    g_main_context_invoke_full(plugin.context, G_PRIORITY_DEFAULT, commit_text_on_webkit_thread, task, text_task_free);
+    return platch_respond_success_std(responsehandle, &STDNULL);
+}
+
+static int on_send_key(const struct raw_std_value *arg, FlutterPlatformMessageResponseHandle *responsehandle) {
+    struct view *view = get_view_arg(arg, responsehandle);
+    if (view == NULL) {
+        return 0;
+    }
+    const struct raw_std_value *key_val = raw_std_map_find_str(arg, "key");
+    if (key_val == NULL || !raw_std_value_is_string(key_val)) {
+        return platch_respond_illegal_arg_std(responsehandle, "Expected `arg['key']` to be a string.");
+    }
+
+    uint32_t key_code = 0;
+    uint32_t hw_code = 0;
+    if (raw_std_string_equals(key_val, "Backspace")) {
+        key_code = XKB_KEY_BackSpace;
+        hw_code = KEY_BACKSPACE + 8;
+    } else if (raw_std_string_equals(key_val, "Enter")) {
+        key_code = XKB_KEY_Return;
+        hw_code = KEY_ENTER + 8;
+    } else if (raw_std_string_equals(key_val, "Tab")) {
+        key_code = XKB_KEY_Tab;
+        hw_code = KEY_TAB + 8;
+    } else if (raw_std_string_equals(key_val, "Escape")) {
+        key_code = XKB_KEY_Escape;
+        hw_code = KEY_ESC + 8;
+    } else if (raw_std_string_equals(key_val, "ArrowLeft")) {
+        key_code = XKB_KEY_Left;
+        hw_code = KEY_LEFT + 8;
+    } else if (raw_std_string_equals(key_val, "ArrowRight")) {
+        key_code = XKB_KEY_Right;
+        hw_code = KEY_RIGHT + 8;
+    } else if (raw_std_string_equals(key_val, "ArrowUp")) {
+        key_code = XKB_KEY_Up;
+        hw_code = KEY_UP + 8;
+    } else if (raw_std_string_equals(key_val, "ArrowDown")) {
+        key_code = XKB_KEY_Down;
+        hw_code = KEY_DOWN + 8;
+    } else {
+        return platch_respond_illegal_arg_std(responsehandle, "Unsupported `key`.");
+    }
+
+    struct key_task *task = calloc(1, sizeof *task);
+    if (task == NULL) {
+        return platch_respond_native_error_std(responsehandle, ENOMEM);
+    }
+    task->view = view_ref(view);
+    task->key_code = key_code;
+    task->hardware_key_code = hw_code;
+    task->time_ms = (uint32_t) (g_get_monotonic_time() / 1000);
+    g_main_context_invoke_full(plugin.context, G_PRIORITY_DEFAULT, send_key_on_webkit_thread, task, key_task_free);
+    return platch_respond_success_std(responsehandle, &STDNULL);
+}
+
 static int on_receive(char *channel, struct platch_obj *object, FlutterPlatformMessageResponseHandle *responsehandle) {
     const struct raw_std_value *envelope, *method, *arg;
     (void) channel;
@@ -993,6 +2010,26 @@ static int on_receive(char *channel, struct platch_obj *object, FlutterPlatformM
         return on_load_url(arg, responsehandle);
     } else if (raw_std_string_equals(method, "reload")) {
         return on_reload(arg, responsehandle);
+    } else if (raw_std_string_equals(method, "goBack")) {
+        return on_go_back(arg, responsehandle);
+    } else if (raw_std_string_equals(method, "goForward")) {
+        return on_go_forward(arg, responsehandle);
+    } else if (raw_std_string_equals(method, "stopLoading")) {
+        return on_stop_loading(arg, responsehandle);
+    } else if (raw_std_string_equals(method, "setAllowedDomains")) {
+        return on_set_allowed_domains(arg, responsehandle);
+    } else if (raw_std_string_equals(method, "clearSession")) {
+        return on_clear_session(arg, responsehandle);
+    } else if (raw_std_string_equals(method, "dispatchTouch")) {
+        return on_dispatch_touch(arg, responsehandle);
+    } else if (raw_std_string_equals(method, "dispatchPointer")) {
+        return on_dispatch_pointer(arg, responsehandle);
+    } else if (raw_std_string_equals(method, "dispatchScroll")) {
+        return on_dispatch_scroll(arg, responsehandle);
+    } else if (raw_std_string_equals(method, "commitText")) {
+        return on_commit_text(arg, responsehandle);
+    } else if (raw_std_string_equals(method, "sendKey")) {
+        return on_send_key(arg, responsehandle);
     } else if (raw_std_string_equals(method, "setPlaneMode")) {
         return on_set_plane_mode(arg, responsehandle);
     } else if (raw_std_string_equals(method, "setGeometry")) {

@@ -109,6 +109,7 @@ struct view {
     bool load_failed;
     guint frame_complete_timeout;
     bool destroyed;
+    uint32_t pointer_modifiers;
     struct {
         bool active;
         int32_t id;
@@ -882,10 +883,6 @@ static gboolean create_on_webkit_thread(gpointer userdata) {
     }
     backend = wpe_view_backend_dmabuf_pool_fdo_get_view_backend(view->pool);
     view->backend = backend;
-    wpe_view_backend_add_activity_state(
-        backend,
-        wpe_view_activity_state_visible | wpe_view_activity_state_focused | wpe_view_activity_state_in_window
-    );
 
     view->pool_to_destroy = view->pool;
     WebKitWebViewBackend *wk_backend = webkit_web_view_backend_new(backend, destroy_pool, view_ref(view));
@@ -920,6 +917,11 @@ static gboolean create_on_webkit_thread(gpointer userdata) {
     WebKitColor black = { .red = 0, .green = 0, .blue = 0, .alpha = 1 };
     webkit_web_view_set_background_color(view->web_view, &black);
     webkit_web_view_set_zoom_level(view->web_view, view->zoom);
+
+    wpe_view_backend_add_activity_state(
+        backend,
+        wpe_view_activity_state_visible | wpe_view_activity_state_focused | wpe_view_activity_state_in_window
+    );
 
     g_signal_connect(view->web_view, "load-failed", G_CALLBACK(on_load_failed), view);
     g_signal_connect(view->web_view, "load-changed", G_CALLBACK(on_load_changed), view);
@@ -1124,14 +1126,31 @@ static gboolean dispatch_pointer_on_webkit_thread(gpointer userdata) {
     int bx = CLAMP((int) lround(task->fx * (double) view->width), 0, MAX(0, view->width - 1));
     int by = CLAMP((int) lround(task->fy * (double) view->height), 0, MAX(0, view->height - 1));
 
+    uint32_t btn_mask = 0;
+    if (task->button == 1) {
+        btn_mask = wpe_input_pointer_modifier_button1;
+    } else if (task->button == 2) {
+        btn_mask = wpe_input_pointer_modifier_button2;
+    } else if (task->button == 3) {
+        btn_mask = wpe_input_pointer_modifier_button3;
+    }
+
+    if (task->type == wpe_input_pointer_event_type_button) {
+        if (task->state != 0) {
+            view->pointer_modifiers |= btn_mask;
+        } else {
+            view->pointer_modifiers &= ~btn_mask;
+        }
+    }
+
     struct wpe_input_pointer_event ev = {
         .type = task->type,
         .time = task->time_ms,
         .x = bx,
         .y = by,
-        .button = task->button,
+        .button = (task->type == wpe_input_pointer_event_type_motion) ? 0 : task->button,
         .state = task->state,
-        .modifiers = 0,
+        .modifiers = view->pointer_modifiers,
     };
     wpe_view_backend_dispatch_pointer_event(view->backend, &ev);
     return G_SOURCE_REMOVE;
@@ -1170,7 +1189,7 @@ static gboolean dispatch_scroll_on_webkit_thread(gpointer userdata) {
             .y = by,
             .axis = 0,
             .value = 0,
-            .modifiers = 0,
+            .modifiers = view->pointer_modifiers,
         },
         .x_axis = -task->dx * view->zoom,
         .y_axis = -task->dy * view->zoom,

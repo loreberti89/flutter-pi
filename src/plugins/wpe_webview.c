@@ -898,18 +898,91 @@ static gboolean create_on_webkit_thread(gpointer userdata) {
         NULL
     );
 
+    WebKitUserContentManager *ucm = NULL;
+    if (view->interactive) {
+        static const char KIOSK_COOKIE_DISMISS_JS[] =
+            "(function(){"
+            "if(window.__dsmindCookieInit)return;window.__dsmindCookieInit=true;"
+            "var SELECTORS=["
+            "'#onetrust-reject-all-handler','.onetrust-close-btn-handler',"
+            "'#CybotCookiebotDialogBodyButtonDecline','#CybotCookiebotDialogBodyLevelButtonLevelOptinDeclineAll',"
+            "'.iubenda-cs-reject-btn','.iubenda-cs-close-btn',"
+            "'#didomi-notice-disagree-button','.didomi-continue-without-agreeing',"
+            "'.cmplz-deny','.cky-btn-reject',"
+            "'.qc-cmp2-summary-buttons button[mode=\"secondary\"]',"
+            "'button#W0wltc'"
+            "];"
+            "var REJECT_RE=/^(rifiuta(\\s+tutt[oi])?|solo\\s+(i\\s+)?necessari|continua\\s+senza\\s+accettare|nega(\\s+tutto)?|reject(\\s+all)?|decline(\\s+all)?|necessary\\s+only|only\\s+necessary|continue\\s+without\\s+accepting)$/i;"
+            "var BANNER_SEL='[id*=\"cookie\" i],[class*=\"cookie\" i],[id*=\"consent\" i],[class*=\"consent\" i],[id*=\"cmp\" i],[class*=\"cmp\" i],[role=\"dialog\"],[aria-modal=\"true\"]';"
+            "function visible(el){if(!el)return false;var s=getComputedStyle(el);if(s.display==='none'||s.visibility==='hidden'||s.opacity==='0')return false;var r=el.getBoundingClientRect();return r.width>0&&r.height>0;}"
+            "function tryClick(el){if(!visible(el))return false;try{el.click();return true;}catch(e){return false;}}"
+            "function sweep(){"
+            "for(var i=0;i<SELECTORS.length;i++){var el=document.querySelector(SELECTORS[i]);if(tryClick(el))return true;}"
+            "var containers=document.querySelectorAll(BANNER_SEL);"
+            "for(var c=0;c<containers.length;c++){"
+            "var btns=containers[c].querySelectorAll('button,a,[role=\"button\"],input[type=\"button\"],input[type=\"submit\"]');"
+            "for(var b=0;b<btns.length;b++){"
+            "var txt=(btns[b].innerText||btns[b].textContent||btns[b].value||btns[b].getAttribute('aria-label')||'').trim().replace(/\\s+/g,' ');"
+            "if(REJECT_RE.test(txt)&&tryClick(btns[b]))return true;"
+            "}"
+            "}"
+            "return false;"
+            "}"
+            "if(sweep())return;"
+            "var tries=0,timer=null;"
+            "var obs=new MutationObserver(function(){"
+            "if(timer)return;"
+            "timer=setTimeout(function(){timer=null;tries++;if(sweep()||tries>20)obs.disconnect();},250);"
+            "});"
+            "if(document.documentElement)obs.observe(document.documentElement,{childList:true,subtree:true});"
+            "setTimeout(function(){obs.disconnect();},8000);"
+            "})();";
+        ucm = webkit_user_content_manager_new();
+        WebKitUserScript *script = webkit_user_script_new(
+            KIOSK_COOKIE_DISMISS_JS,
+            WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+            WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END,
+            NULL,
+            NULL
+        );
+        webkit_user_content_manager_add_script(ucm, script);
+        webkit_user_script_unref(script);
+    }
+
     if (view->ephemeral) {
         WebKitNetworkSession *session = webkit_network_session_new_ephemeral();
+        if (ucm != NULL) {
+            view->web_view = WEBKIT_WEB_VIEW(g_object_new(
+                WEBKIT_TYPE_WEB_VIEW,
+                "backend", wk_backend,
+                "settings", settings,
+                "network-session", session,
+                "user-content-manager", ucm,
+                NULL
+            ));
+        } else {
+            view->web_view = WEBKIT_WEB_VIEW(g_object_new(
+                WEBKIT_TYPE_WEB_VIEW,
+                "backend", wk_backend,
+                "settings", settings,
+                "network-session", session,
+                NULL
+            ));
+        }
+        g_object_unref(session);
+    } else if (ucm != NULL) {
         view->web_view = WEBKIT_WEB_VIEW(g_object_new(
             WEBKIT_TYPE_WEB_VIEW,
             "backend", wk_backend,
             "settings", settings,
-            "network-session", session,
+            "user-content-manager", ucm,
             NULL
         ));
-        g_object_unref(session);
     } else {
         view->web_view = WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW, "backend", wk_backend, "settings", settings, NULL));
+    }
+    if (ucm != NULL) {
+        g_object_unref(ucm);
     }
     g_object_unref(settings);
 

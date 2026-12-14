@@ -48,6 +48,7 @@
 #include "pluginregistry.h"
 #include "texture_registry.h"
 #include "util/asserts.h"
+#include "util/cloexec.h"
 #include "util/geometry.h"
 #include "util/logging.h"
 #include "util/refcounting.h"
@@ -561,6 +562,8 @@ static gboolean create_on_webkit_thread(gpointer userdata) {
         FALSE,
         NULL
     );
+    // Creating the view starts the WebKit processes: they must not inherit a video decoder we have open.
+    fds_set_cloexec();
     view->web_view = WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW, "backend", wk_backend, "settings", settings, NULL));
     g_object_unref(settings);
 

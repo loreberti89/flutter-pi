@@ -25,6 +25,7 @@
 #include "pluginregistry.h"
 #include "plugins/gstreamer_video_player.h"
 #include "texture_registry.h"
+#include "util/cloexec.h"
 #include "util/collection.h"
 #include "util/logging.h"
 #include "window.h"
@@ -969,6 +970,23 @@ static void on_bus_message(struct gstplayer *player, GstMessage *msg) {
     return;
 }
 
+/// Runs in the thread that posts the message, right after an element opened its device (NULL -> READY): the v4l2
+/// decoders open it without O_CLOEXEC, see fds_set_cloexec.
+static GstBusSyncReply on_bus_sync_message(GstBus *bus, GstMessage *msg, gpointer userdata) {
+    GstState old, current, pending;
+
+    (void) bus;
+    (void) userdata;
+
+    if (GST_MESSAGE_TYPE(msg) == GST_MESSAGE_STATE_CHANGED) {
+        gst_message_parse_state_changed(msg, &old, &current, &pending);
+        if (old == GST_STATE_NULL && current == GST_STATE_READY) {
+            fds_set_cloexec();
+        }
+    }
+    return GST_BUS_PASS;
+}
+
 static int on_bus_fd_ready(sd_event_source *s, int fd, uint32_t revents, void *userdata) {
     struct gstplayer *player;
     GstMessage *msg;
@@ -1595,6 +1613,7 @@ static int init(struct gstplayer *player, bool force_sw_decoders) {
     }
 
     bus = gst_pipeline_get_bus(GST_PIPELINE(pipeline));
+    gst_bus_set_sync_handler(bus, on_bus_sync_message, NULL, NULL);
 
     gst_bus_get_pollfd(bus, &fd);
 

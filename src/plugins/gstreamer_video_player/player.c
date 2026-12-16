@@ -476,6 +476,23 @@ static int apply_shared_base_time(struct gstplayer *player, GstState current_sta
     return 0;
 }
 
+/**
+ * @brief GST_SEEK_FLAG_SEGMENT while looping forward, else 0.
+ *
+ * A segment seek makes the pipeline post SEGMENT_DONE (instead of EOS) at the end of the file, and the loop is then
+ * a non-flushing seek back to 0 (see GST_MESSAGE_SEGMENT_DONE): the decoder and the sinks keep running and
+ * running-time continues, so the loop has no gap and a shared base time (playAt) stays valid without re-arming.
+ * Every seek while looping must carry it (an instant rate change is refused if its flags differ from the segment's).
+ *
+ * Only for the default pipeline (uridecodebin, one file). Custom pipelines keep the flushing loop on EOS:
+ * splitmuxsrc (gapless playlists) stalls after its first part on a segment seek, with neither SEGMENT_DONE nor EOS
+ * (GStreamer 1.26, tested on Pi 4).
+ */
+static GstSeekFlags loop_segment_flag(struct gstplayer *player) {
+    return player->looping && player->direction == kForward && player->pipeline_description == NULL ? GST_SEEK_FLAG_SEGMENT :
+                                                                                                     GST_SEEK_FLAG_NONE;
+}
+
 static int apply_playback_state(struct gstplayer *player) {
     GstStateChangeReturn ok;
     GstState desired_state, current_state = GST_STATE_VOID_PENDING, pending_state = GST_STATE_VOID_PENDING;
@@ -535,7 +552,7 @@ static int apply_playback_state(struct gstplayer *player) {
                 GST_ELEMENT(player->pipeline),
                 desired_rate,
                 GST_FORMAT_TIME,
-                GST_SEEK_FLAG_INSTANT_RATE_CHANGE,
+                GST_SEEK_FLAG_INSTANT_RATE_CHANGE | loop_segment_flag(player),
                 GST_SEEK_TYPE_NONE,
                 0,
                 GST_SEEK_TYPE_NONE,
@@ -577,7 +594,7 @@ static int apply_playback_state(struct gstplayer *player) {
                     GST_ELEMENT(player->pipeline),
                     desired_rate,
                     GST_FORMAT_TIME,
-                    GST_SEEK_FLAG_FLUSH |
+                    GST_SEEK_FLAG_FLUSH | loop_segment_flag(player) |
                         (player->do_fast_seeking ? GST_SEEK_FLAG_KEY_UNIT | GST_SEEK_FLAG_SNAP_NEAREST : GST_SEEK_FLAG_ACCURATE),
                     GST_SEEK_TYPE_SET,
                     position,
@@ -867,6 +884,32 @@ static void on_bus_message(struct gstplayer *player, GstMessage *msg) {
             }
             break;
 
+        case GST_MESSAGE_SEGMENT_DONE:
+            // End of a segment-seek loop (see loop_segment_flag): the data already queued is still playing.
+            if (loop_segment_flag(player) != GST_SEEK_FLAG_NONE) {
+                gboolean seek_ok = gst_element_seek(
+                    GST_ELEMENT(player->pipeline),
+                    player->current_playback_rate,
+                    GST_FORMAT_TIME,
+                    GST_SEEK_FLAG_SEGMENT | GST_SEEK_FLAG_ACCURATE,
+                    GST_SEEK_TYPE_SET,
+                    0,
+                    GST_SEEK_TYPE_SET,
+                    GST_CLOCK_TIME_NONE
+                );
+                if (seek_ok) {
+                    GST_PLOG(player, "LOOP", "🔄 SEGMENT_DONE: gapless loop, non-flushing segment seek to 0");
+                } else {
+                    GST_PLOG_ERR(player, "LOOP", "❌ SEGMENT_DONE: non-flushing segment seek to 0 FAILED!");
+                }
+            } else if (!player->is_eos) {
+                // Looping was turned off during a looping segment: the segment end is the end of the video.
+                GST_PLOG(player, "LOOP", "📢 SEGMENT_DONE with looping off: notifying EOS to Flutter");
+                player->is_eos = true;
+                notifier_notify(&player->eos_notifier, NULL);
+            }
+            break;
+
         case GST_MESSAGE_CLOCK_LOST:
             GST_PLOG_WARN(
                 player,
@@ -934,7 +977,7 @@ static void on_bus_message(struct gstplayer *player, GstMessage *msg) {
                         GST_ELEMENT(player->pipeline),
                         player->current_playback_rate,
                         GST_FORMAT_TIME,
-                        GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_ACCURATE,
+                        GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_ACCURATE | loop_segment_flag(player),
                         GST_SEEK_TYPE_SET,
                         0,
                         GST_SEEK_TYPE_SET,

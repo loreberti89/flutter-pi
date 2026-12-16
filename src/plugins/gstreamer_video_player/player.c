@@ -700,12 +700,10 @@ static int apply_playback_state(struct gstplayer *player) {
 }
 
 /**
- * @brief Get the running-time of the end of the stream (i.e. the running-time of EOS) for the sync loop.
+ * @brief Get the running-time at which the last rendered buffer ends (i.e. the running-time of EOS).
  *
- * The end is the stream duration (falls back to the end of the last rendered buffer if the duration is unknown),
- * converted with the segment of the appsink "last-sample" (enabled by default on basesink), so it is independent of
- * the position the current segment started at. Must be called before the next flushing seek (which clears the last
- * sample).
+ * Uses the appsink "last-sample" (enabled by default on basesink), so it is exact and independent of the position
+ * the current segment started at. Must be called before the next flushing seek (which clears the last sample).
  */
 static bool get_last_buffer_end_running_time(struct gstplayer *player, GstClockTime *running_time_out) {
     const GstSegment *segment;
@@ -725,20 +723,11 @@ static bool get_last_buffer_end_running_time(struct gstplayer *player, GstClockT
         goto out_unref_sample;
     }
 
-    // The loop ends at the stream duration, the same value the app gets as the video duration and uses to compute
-    // the shared timeline. The end of the last buffer can differ from it by a frame depending on the decoder and
-    // the output path (e.g. Pi 4 hardware decoder + KMS plane vs Pi 5 software decoder): using it shifted every
-    // loop by that frame, so nodes drifted apart by one frame per loop.
-    gint64 duration = -1;
-    if (gst_element_query_duration(player->pipeline, GST_FORMAT_TIME, &duration) && duration > 0) {
-        end = (GstClockTime) duration;
-    } else {
-        end = GST_BUFFER_PTS(buffer);
-        if (GST_BUFFER_DURATION_IS_VALID(buffer)) {
-            end += GST_BUFFER_DURATION(buffer);
-        } else if (player->has_gst_info && GST_VIDEO_INFO_FPS_N(&player->gst_info) > 0) {
-            end += gst_util_uint64_scale_int(GST_SECOND, GST_VIDEO_INFO_FPS_D(&player->gst_info), GST_VIDEO_INFO_FPS_N(&player->gst_info));
-        }
+    end = GST_BUFFER_PTS(buffer);
+    if (GST_BUFFER_DURATION_IS_VALID(buffer)) {
+        end += GST_BUFFER_DURATION(buffer);
+    } else if (player->has_gst_info && GST_VIDEO_INFO_FPS_N(&player->gst_info) > 0) {
+        end += gst_util_uint64_scale_int(GST_SECOND, GST_VIDEO_INFO_FPS_D(&player->gst_info), GST_VIDEO_INFO_FPS_N(&player->gst_info));
     }
 
     if (GST_CLOCK_TIME_IS_VALID(segment->stop) && end > segment->stop) {

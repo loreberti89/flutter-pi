@@ -250,6 +250,60 @@ static uint32_t import_sand128(struct plane_importer *importer, GstBuffer *buffe
     return add_fb_from_dmabufs(importer, width, height, DRM_FORMAT_NV12, 2, fds, pitches, offsets, true, DRM_FORMAT_MOD_BROADCOM_SAND128);
 }
 
+/// Linear NV12 / I420 frame in dmabufs (Raspberry Pi 4 H.264 decoder): imported as is, every plane from the dmabuf
+/// that holds it. Returns 0 if the frame can't be imported (e.g. a plane not in a dmabuf).
+static uint32_t import_linear_dmabuf(struct plane_importer *importer, GstBuffer *buffer, const GstVideoInfo *info, uint32_t fourcc) {
+    int n_planes = GST_VIDEO_INFO_N_PLANES(info);
+    GstVideoMeta *meta = gst_buffer_get_video_meta(buffer);
+    int fds[3] = { 0 };
+    uint32_t pitches[3] = { 0 }, offsets[3] = { 0 };
+
+    if (n_planes < 1 || n_planes > 3) {
+        return 0;
+    }
+
+    for (int p = 0; p < n_planes; p++) {
+        gsize plane_offset = meta != NULL ? meta->offset[p] : GST_VIDEO_INFO_PLANE_OFFSET(info, p);
+        gint plane_stride = meta != NULL ? meta->stride[p] : GST_VIDEO_INFO_PLANE_STRIDE(info, p);
+        guint index, length;
+        gsize skip;
+
+        if (!gst_buffer_find_memory(buffer, plane_offset, 1, &index, &length, &skip)) {
+            return 0;
+        }
+        GstMemory *memory = gst_buffer_peek_memory(buffer, index);
+        if (!gst_is_dmabuf_memory(memory) || plane_stride <= 0) {
+            return 0;
+        }
+        fds[p] = gst_dmabuf_memory_get_fd(memory);
+        offsets[p] = memory->offset + skip;
+        pitches[p] = plane_stride;
+    }
+
+    return add_fb_from_dmabufs(
+        importer,
+        GST_VIDEO_INFO_WIDTH(info),
+        GST_VIDEO_INFO_HEIGHT(info),
+        fourcc,
+        n_planes,
+        fds,
+        pitches,
+        offsets,
+        false,
+        DRM_FORMAT_MOD_LINEAR
+    );
+}
+
+/// FLUTTERPI_PLANE_COPY_LINEAR=1: copy linear dmabuf frames too (as before 2026-12-16), for comparison and as a way back.
+static bool copy_linear_dmabufs(void) {
+    static int value = -1;
+    if (value < 0) {
+        const char *env = getenv("FLUTTERPI_PLANE_COPY_LINEAR");
+        value = env != NULL && strcmp(env, "1") == 0;
+    }
+    return value;
+}
+
 static int alloc_copy_buffers(struct plane_importer *importer, const GstVideoInfo *info, uint32_t fourcc) {
     int width = GST_VIDEO_INFO_WIDTH(info), height = GST_VIDEO_INFO_HEIGHT(info);
     int n_planes = GST_VIDEO_INFO_N_PLANES(info);
@@ -438,11 +492,15 @@ int plane_importer_import(struct plane_importer *importer, GstSample *sample, st
     } else if (is_sand) {
         LOG_ERROR("SAND128 video frame is not in a dmabuf.\n");
         return ENOTSUP;
+    } else if (is_dmabuf && !copy_linear_dmabufs() && (fb_id = import_linear_dmabuf(importer, buffer, &info, fourcc)) != 0) {
+        // Raspberry Pi 4 H.264 decoder (bcm2835-codec): shown as is, the decoder buffer stays held until replaced
+        // on screen. These frames used to be copied, because the decoder hung when stopped while one of its buffers
+        // wasn't back; the cause turned out to be the WebKit processes inheriting the decoder's file descriptors
+        // (fixed with fds_set_cloexec, see util/cloexec.h).
+        path = "linear dmabuf";
     } else {
-        // Linear frames (Raspberry Pi 4 H.264 decoder, software decoders) are copied: a decoder buffer shown
-        // directly stays held by the display, and the Pi 4 firmware H.264 decoder (bcm2835-codec) hangs
-        // when it's stopped or flushed (seek) while one of its buffers isn't back ("Timeout waiting for
-        // buffers to be returned"). The copy gives the buffer back right away.
+        // Frames in normal memory (software decoders, e.g. H.264 on the Pi 5), or linear dmabufs that couldn't be
+        // imported: copied into a dumb buffer.
         copy_buffer = copy_frame(importer, buffer, &info, fourcc);
         if (copy_buffer == NULL) {
             // No free buffer right now (or out of memory): skip this frame.

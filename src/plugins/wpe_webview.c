@@ -679,13 +679,21 @@ static gboolean on_load_failed(WebKitWebView *web_view, WebKitLoadEvent event, g
     (void) web_view;
     (void) event;
 
+    if (error != NULL &&
+        (g_error_matches(error, WEBKIT_NETWORK_ERROR, WEBKIT_NETWORK_ERROR_CANCELLED) ||
+         g_error_matches(error, WEBKIT_POLICY_ERROR, WEBKIT_POLICY_ERROR_FRAME_LOAD_INTERRUPTED_BY_POLICY_CHANGE))) {
+        return FALSE;
+    }
+
     LOG_ERROR("WPE: couldn't load %s: %s\n", uri, error->message);
     view->load_failed = true;
     send_event_on_platform_thread("loadFailed", view->id, error->message);
     if (view->interactive) {
         send_nav_state_on_platform_thread(view);
     }
-    return FALSE;
+    // Impedisce a WebKit di caricare la propria pagina di errore interna (che emetterebbe
+    // WEBKIT_LOAD_STARTED -> WEBKIT_LOAD_FINISHED e annullerebbe il retry lato Dart).
+    return TRUE;
 }
 
 static void on_load_changed(WebKitWebView *web_view, WebKitLoadEvent event, gpointer userdata) {

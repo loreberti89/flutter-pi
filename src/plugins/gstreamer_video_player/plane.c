@@ -69,6 +69,11 @@ struct plane_frame {
     bool owns_fb;
     GstSample *sample;
     struct copy_buffer *copy_buffer;
+
+    /// Layout of the frame, for screenshots (see read_plane_frame_rgba): size, colorimetry, and NV12 or I420
+    /// (NV12 for SAND128).
+    GstVideoInfo info;
+    bool is_sand;
 };
 
 static void free_copy_buffer(int drm_fd, struct copy_buffer *buf) {
@@ -431,6 +436,179 @@ static enum pixfmt pixfmt_for_drm_fourcc(uint32_t fourcc) {
     return fourcc == DRM_FORMAT_NV12 ? PIXFMT_NV12 : PIXFMT_YUV420;
 }
 
+/// Where the 4:2:0 planes of a frame are in memory, for reading single pixels.
+struct yuv_planes {
+    /// SAND128: 128 byte wide columns; the strides are then the distance between columns.
+    bool sand;
+    /// NV12 (u is the interleaved UV plane) or I420.
+    bool nv12;
+    const uint8_t *y, *u, *v;
+    size_t y_stride, u_stride, v_stride;
+};
+
+static inline const uint8_t *yuv_luma_at(const struct yuv_planes *p, int x, int y) {
+    if (p->sand) {
+        return p->y + (size_t) (x >> 7) * p->y_stride + (size_t) y * 128 + (x & 127);
+    }
+    return p->y + (size_t) y * p->y_stride + x;
+}
+
+/// Reads Cb, Cr of pixel (x, y).
+static inline void yuv_chroma_at(const struct yuv_planes *p, int x, int y, int *cb, int *cr) {
+    int cx = x >> 1, cy = y >> 1;
+    if (p->sand) {
+        int bx = cx * 2;
+        const uint8_t *uv = p->u + (size_t) (bx >> 7) * p->u_stride + (size_t) cy * 128 + (bx & 127);
+        *cb = uv[0];
+        *cr = uv[1];
+    } else if (p->nv12) {
+        const uint8_t *uv = p->u + (size_t) cy * p->u_stride + cx * 2;
+        *cb = uv[0];
+        *cr = uv[1];
+    } else {
+        *cb = p->u[(size_t) cy * p->u_stride + cx];
+        *cr = p->v[(size_t) cy * p->v_stride + cx];
+    }
+}
+
+static inline uint8_t clamp_u8(float v) {
+    return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_t) (v + 0.5f);
+}
+
+/// Nearest-neighbour scale of an area of the frame to RGBA (enough for a preview, and it reads only the pixels
+/// it needs: the frame can be in uncached memory).
+static void yuv_planes_to_rgba(
+    const struct yuv_planes *planes,
+    const GstVideoInfo *info,
+    double src_x,
+    double src_y,
+    double src_w,
+    double src_h,
+    int out_w,
+    int out_h,
+    uint8_t *rgba_out
+) {
+    int width = GST_VIDEO_INFO_WIDTH(info), height = GST_VIDEO_INFO_HEIGHT(info);
+    bool bt601 = GST_VIDEO_INFO_COLORIMETRY(info).matrix == GST_VIDEO_COLOR_MATRIX_BT601;
+    bool full_range = GST_VIDEO_INFO_COLORIMETRY(info).range == GST_VIDEO_COLOR_RANGE_0_255;
+    float kr = bt601 ? 1.402f : 1.5748f, kgb = bt601 ? 0.344136f : 0.1873f, kgr = bt601 ? 0.714136f : 0.4681f,
+          kb = bt601 ? 1.772f : 1.8556f;
+    float ys = full_range ? 1.0f : 255.0f / 219.0f, yo = full_range ? 0 : 16, cs = full_range ? 1.0f : 255.0f / 224.0f;
+    int *xs = malloc(sizeof(int) * out_w);
+
+    if (xs == NULL) {
+        memset(rgba_out, 0, (size_t) out_w * out_h * 4);
+        return;
+    }
+    for (int ox = 0; ox < out_w; ox++) {
+        int x = (int) (src_x + (ox + 0.5) * src_w / out_w);
+        xs[ox] = x < 0 ? 0 : x >= width ? width - 1 : x;
+    }
+
+    for (int oy = 0; oy < out_h; oy++) {
+        int y = (int) (src_y + (oy + 0.5) * src_h / out_h);
+        y = y < 0 ? 0 : y >= height ? height - 1 : y;
+        uint8_t *out = rgba_out + (size_t) oy * out_w * 4;
+
+        for (int ox = 0; ox < out_w; ox++) {
+            int cb, cr;
+            float l = (*yuv_luma_at(planes, xs[ox], y) - yo) * ys;
+            yuv_chroma_at(planes, xs[ox], y, &cb, &cr);
+            float u = (cb - 128) * cs, v = (cr - 128) * cs;
+
+            out[0] = clamp_u8(l + kr * v);
+            out[1] = clamp_u8(l - kgb * u - kgr * v);
+            out[2] = clamp_u8(l + kb * u);
+            out[3] = 255;
+            out += 4;
+        }
+    }
+    free(xs);
+}
+
+/// window_video_frame.read_rgba of the plane frames.
+static int read_plane_frame_rgba(void *userdata, double src_x, double src_y, double src_w, double src_h, int out_w, int out_h, uint8_t *rgba_out) {
+    struct plane_frame *frame = userdata;
+    const GstVideoInfo *info = &frame->info;
+    struct yuv_planes planes = { .nv12 = GST_VIDEO_INFO_FORMAT(info) == GST_VIDEO_FORMAT_NV12 };
+
+    if (frame->copy_buffer != NULL) {
+        // Copied into a dumb buffer (see copy_frame): the copy is read, the decoder buffer is gone.
+        struct copy_buffer *buf = frame->copy_buffer;
+        planes.y = buf->map + buf->offsets[0];
+        planes.y_stride = buf->pitches[0];
+        planes.u = buf->map + buf->offsets[1];
+        planes.u_stride = buf->pitches[1];
+        if (!planes.nv12) {
+            planes.v = buf->map + buf->offsets[2];
+            planes.v_stride = buf->pitches[2];
+        }
+        yuv_planes_to_rgba(&planes, info, src_x, src_y, src_w, src_h, out_w, out_h, rgba_out);
+        return 0;
+    }
+
+    if (frame->sample == NULL) {
+        return EINVAL;
+    }
+    GstBuffer *buffer = gst_sample_get_buffer(frame->sample);
+
+    if (frame->is_sand) {
+        // As in import_sand128: one memory per plane, or luma and chroma lines in the same columns.
+        unsigned n_memories = gst_buffer_n_memory(buffer);
+        size_t n_columns = (GST_VIDEO_INFO_WIDTH(info) + 127) / 128;
+        GstMapInfo maps[2];
+        unsigned n_mapped = 0;
+        int ok = 0;
+
+        if (n_memories != 1 && n_memories != 2) {
+            return ENOTSUP;
+        }
+        for (; n_mapped < n_memories; n_mapped++) {
+            if (!gst_memory_map(gst_buffer_peek_memory(buffer, n_mapped), &maps[n_mapped], GST_MAP_READ)) {
+                ok = EIO;
+                goto out_unmap_sand;
+            }
+        }
+
+        planes.sand = true;
+        planes.nv12 = true;
+        planes.y = maps[0].data;
+        planes.y_stride = maps[0].size / n_columns;
+        if (n_memories == 2) {
+            planes.u = maps[1].data;
+            planes.u_stride = maps[1].size / n_columns;
+        } else {
+            size_t column_height = maps[0].size / (n_columns * 128);
+            planes.u = maps[0].data + column_height / 3 * 2 * 128;
+            planes.u_stride = planes.y_stride;
+        }
+        yuv_planes_to_rgba(&planes, info, src_x, src_y, src_w, src_h, out_w, out_h, rgba_out);
+
+out_unmap_sand:
+        for (unsigned i = 0; i < n_mapped; i++) {
+            gst_memory_unmap(gst_buffer_peek_memory(buffer, i), &maps[i]);
+        }
+        return ok;
+    }
+
+    // Linear NV12 / I420, in dmabufs or normal memory: mapped plane by plane (with the video meta, if any).
+    GstVideoFrame vframe;
+    if (!gst_video_frame_map(&vframe, (GstVideoInfo *) info, buffer, GST_MAP_READ)) {
+        return EIO;
+    }
+    planes.y = GST_VIDEO_FRAME_PLANE_DATA(&vframe, 0);
+    planes.y_stride = GST_VIDEO_FRAME_PLANE_STRIDE(&vframe, 0);
+    planes.u = GST_VIDEO_FRAME_PLANE_DATA(&vframe, 1);
+    planes.u_stride = GST_VIDEO_FRAME_PLANE_STRIDE(&vframe, 1);
+    if (!planes.nv12) {
+        planes.v = GST_VIDEO_FRAME_PLANE_DATA(&vframe, 2);
+        planes.v_stride = GST_VIDEO_FRAME_PLANE_STRIDE(&vframe, 2);
+    }
+    yuv_planes_to_rgba(&planes, info, src_x, src_y, src_w, src_h, out_w, out_h, rgba_out);
+    gst_video_frame_unmap(&vframe);
+    return 0;
+}
+
 int plane_importer_import(struct plane_importer *importer, GstSample *sample, struct window_video_frame *frame_out) {
     struct plane_frame *frame;
     GstVideoInfo info;
@@ -541,6 +719,8 @@ int plane_importer_import(struct plane_importer *importer, GstSample *sample, st
     frame->copy_buffer = copy_buffer;
     // A copied frame doesn't need the decoder buffer anymore.
     frame->sample = copy_buffer == NULL ? gst_sample_ref(sample) : NULL;
+    frame->info = info;
+    frame->is_sand = is_sand;
 
     int32_t src_x = 0, src_y = 0, src_w = GST_VIDEO_INFO_WIDTH(&info), src_h = GST_VIDEO_INFO_HEIGHT(&info);
     GstVideoCropMeta *crop = gst_buffer_get_video_crop_meta(buffer);
@@ -562,6 +742,7 @@ int plane_importer_import(struct plane_importer *importer, GstSample *sample, st
         .src_h = src_h,
         .release = on_release_plane_frame,
         .userdata = frame,
+        .read_rgba = read_plane_frame_rgba,
     };
     return 0;
 }

@@ -20,6 +20,7 @@
 #include "util/collection.h"
 #include "util/list.h"
 #include "util/logging.h"
+#include "window.h"
 
 #define GST_PLUG_LOG(fmt, ...) \
     fprintf(stderr, "[GST-PLUGIN] " fmt "\n", ##__VA_ARGS__)
@@ -1938,6 +1939,68 @@ static int on_set_plane_mode_v2(const struct raw_std_value *arg, FlutterPlatform
     return platch_respond_success_std(responsehandle, &STDBOOL(ok == 0));
 }
 
+/// arg: {scale: double}
+/// -> list, bottom-most first, of the videos on KMS planes as they are on screen (see window_snapshot_video_layers):
+///    {rect: [x, y, w, h] in physical pixels of the flutter view, width: int, height: int,
+///     rgba: Uint8List (width * height * 4, opaque) or null if the picture can't be read}
+static int on_snapshot_video_layers_v2(const struct raw_std_value *arg, FlutterPlatformMessageResponseHandle *responsehandle) {
+    const struct raw_std_value *scale_value;
+    struct window_video_snapshot *snapshots;
+    struct std_value list;
+    struct window *window;
+    size_t n_snapshots;
+    double scale;
+    int ok;
+
+    scale_value = raw_std_value_is_map(arg) ? raw_std_map_find_str(arg, "scale") : NULL;
+    if (scale_value == NULL || !raw_std_value_is_float64(scale_value) || !(raw_std_value_as_float64(scale_value) > 0)) {
+        return platch_respond_illegal_arg_std(responsehandle, "Expected `arg['scale']` to be a positive double.");
+    }
+    scale = raw_std_value_as_float64(scale_value);
+
+    window = flutterpi_get_main_window(plugin.flutterpi);
+    if (window == NULL) {
+        return platch_respond_success_std(responsehandle, &(struct std_value){ .type = kStdList, .size = 0 });
+    }
+
+    ok = window_snapshot_video_layers(window, scale, &snapshots, &n_snapshots);
+    if (ok != 0) {
+        return platch_respond_native_error_std(responsehandle, ok);
+    }
+
+    list.type = kStdList;
+    list.size = n_snapshots;
+    list.list = n_snapshots > 0 ? alloca(sizeof(struct std_value) * n_snapshots) : NULL;
+    for (size_t i = 0; i < n_snapshots; i++) {
+        const struct window_video_snapshot *s = &snapshots[i];
+        struct std_value *rect = alloca(sizeof(struct std_value) * 4);
+
+        rect[0] = STDFLOAT64(s->rect.offset.x);
+        rect[1] = STDFLOAT64(s->rect.offset.y);
+        rect[2] = STDFLOAT64(s->rect.size.x);
+        rect[3] = STDFLOAT64(s->rect.size.y);
+
+        // Not STDMAP4: its compound literals would only live until the end of this iteration.
+        struct std_value *keys = alloca(sizeof(struct std_value) * 4);
+        struct std_value *values = alloca(sizeof(struct std_value) * 4);
+        keys[0] = STDSTRING("rect");
+        values[0] = (struct std_value){ .type = kStdList, .size = 4, .list = rect };
+        keys[1] = STDSTRING("width");
+        values[1] = STDINT32(s->width);
+        keys[2] = STDSTRING("height");
+        values[2] = STDINT32(s->height);
+        keys[3] = STDSTRING("rgba");
+        values[3] = s->rgba != NULL
+                        ? (struct std_value){ .type = kStdUInt8Array, .size = (size_t) s->width * s->height * 4, .uint8array = s->rgba }
+                        : STDNULL;
+        list.list[i] = (struct std_value){ .type = kStdMap, .size = 4, .keys = keys, .values = values };
+    }
+
+    ok = platch_respond_success_std(responsehandle, &list);
+    window_video_snapshots_free(snapshots, n_snapshots);
+    return ok;
+}
+
 /// Reads a list of 4 numbers (x, y, width, height).
 static bool get_rect_from_map(const struct raw_std_value *map, const char *key, struct aa_rect *rect_out) {
     const struct raw_std_value *list;
@@ -2204,6 +2267,8 @@ static int on_receive_method_channel_v2(char *channel, struct platch_obj *object
         return on_timeline_add_gap_v2(arg, responsehandle);
     } else if (raw_std_string_equals(method, "animatePlaneGeometry")) {
         return on_animate_plane_geometry_v2(arg, responsehandle);
+    } else if (raw_std_string_equals(method, "snapshotVideoLayers")) {
+        return on_snapshot_video_layers_v2(arg, responsehandle);
     } else {
         return platch_respond_not_implemented(responsehandle);
     }

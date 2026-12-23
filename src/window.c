@@ -1922,6 +1922,110 @@ bool window_video_layer_has_failed(struct window *window, struct window_video_la
     return failed;
 }
 
+#define MAX_VIDEO_SNAPSHOTS 8
+
+int window_snapshot_video_layers(
+    struct window *window,
+    double scale,
+    struct window_video_snapshot **snapshots_out,
+    size_t *n_snapshots_out
+) {
+    struct {
+        struct video_frame_box *box;
+        struct aa_rect rect, crop;
+    } shown[MAX_VIDEO_SNAPSHOTS];
+    struct window_video_snapshot *snapshots;
+    size_t n_shown = 0;
+
+    ASSERT_NOT_NULL(window);
+    ASSERT_NOT_NULL(snapshots_out);
+    ASSERT_NOT_NULL(n_snapshots_out);
+
+    *snapshots_out = NULL;
+    *n_snapshots_out = 0;
+    if (window->push_composition != kms_window_push_composition || !(scale > 0)) {
+        return 0;
+    }
+
+    // The layers as the last commit put them on screen (same order and conditions as
+    // kms_window_push_video_layers_locked). The frames are held, so they can be read without the lock.
+    window_lock(window);
+    list_for_each_entry(struct window_video_layer, layer, &window->kms.video_layers, entry) {
+        if (n_shown == MAX_VIDEO_SNAPSHOTS) {
+            break;
+        }
+        if (layer->failed || !layer->visible || !layer->has_geometry || layer->current == NULL) {
+            continue;
+        }
+        if (layer->hold_until_new_frame && layer->current->seq <= layer->hold_after_seq) {
+            continue;
+        }
+        shown[n_shown].box = video_frame_box_ref(layer->current);
+        shown[n_shown].rect = layer->rect;
+        shown[n_shown].crop = layer->crop;
+        n_shown++;
+    }
+    window_unlock(window);
+
+    if (n_shown == 0) {
+        return 0;
+    }
+
+    snapshots = calloc(n_shown, sizeof *snapshots);
+    if (snapshots == NULL) {
+        for (size_t i = 0; i < n_shown; i++) {
+            video_frame_box_unref(shown[i].box);
+        }
+        return ENOMEM;
+    }
+
+    for (size_t i = 0; i < n_shown; i++) {
+        const struct window_video_frame *frame = &shown[i].box->frame;
+        struct aa_rect crop = shown[i].crop;
+        int width = (int) lround(shown[i].rect.size.x * scale);
+        int height = (int) lround(shown[i].rect.size.y * scale);
+
+        snapshots[i].rect = shown[i].rect;
+        if (frame->read_rgba != NULL && width > 0 && height > 0 && width <= 8192 && height <= 8192) {
+            uint8_t *rgba = malloc((size_t) width * height * 4);
+            if (rgba != NULL) {
+                int ok = frame->read_rgba(
+                    frame->userdata,
+                    frame->src_x + crop.offset.x * frame->src_w,
+                    frame->src_y + crop.offset.y * frame->src_h,
+                    crop.size.x * frame->src_w,
+                    crop.size.y * frame->src_h,
+                    width,
+                    height,
+                    rgba
+                );
+                if (ok == 0) {
+                    snapshots[i].rgba = rgba;
+                    snapshots[i].width = width;
+                    snapshots[i].height = height;
+                } else {
+                    free(rgba);
+                }
+            }
+        }
+        video_frame_box_unref(shown[i].box);
+    }
+
+    *snapshots_out = snapshots;
+    *n_snapshots_out = n_shown;
+    return 0;
+}
+
+void window_video_snapshots_free(struct window_video_snapshot *snapshots, size_t n_snapshots) {
+    if (snapshots == NULL) {
+        return;
+    }
+    for (size_t i = 0; i < n_snapshots; i++) {
+        free(snapshots[i].rgba);
+    }
+    free(snapshots);
+}
+
 static void kms_window_stop_video_presenter(struct window *window) {
     window_lock(window);
     bool running = window->kms.has_video_presenter;

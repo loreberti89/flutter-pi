@@ -192,6 +192,12 @@ struct window_video_frame {
 
     void (*release)(void *userdata);
     void *userdata;
+
+    /// Optional, for screenshots (see @ref window_snapshot_video_layers): scales the area @p src_x, @p src_y,
+    /// @p src_w, @p src_h (framebuffer pixels) of the frame to @p out_w x @p out_h opaque RGBA8888 pixels in
+    /// @p rgba_out. Called on any thread while the frame is held. Returns 0 on success. NULL if the frame can't
+    /// be read.
+    int (*read_rgba)(void *userdata, double src_x, double src_y, double src_w, double src_h, int out_w, int out_h, uint8_t *rgba_out);
 };
 
 typedef void (*window_video_layer_failed_cb_t)(void *userdata);
@@ -267,5 +273,35 @@ void window_video_layer_set_z(struct window *window, struct window_video_layer *
  * @brief True if the video layer has failed (see @ref window_video_layer_failed_cb_t).
  */
 bool window_video_layer_has_failed(struct window *window, struct window_video_layer *layer);
+
+/**
+ * @brief A video layer as it is on screen, for a screenshot (see @ref window_snapshot_video_layers).
+ */
+struct window_video_snapshot {
+    /// The area the video covers, in physical pixels of the flutter view (as given to the layer).
+    struct aa_rect rect;
+
+    /// The picture shown in @ref rect, @ref width x @ref height opaque RGBA8888 pixels. NULL if the frame
+    /// can't be read: the area is then unknown (e.g. black).
+    uint8_t *rgba;
+    int width, height;
+};
+
+/**
+ * @brief Reads the video layers as they are on screen, bottom-most first: where each one is, and its current
+ * picture scaled by @p scale (1 = one pixel per physical pixel of the flutter view).
+ *
+ * Done on the calling thread, outside the window lock (the frames are held meanwhile). Returns 0 and sets
+ * @p snapshots_out (free it with @ref window_video_snapshots_free) and @p n_snapshots_out, which is 0 if no
+ * video is on screen or the window has no video layers.
+ */
+int window_snapshot_video_layers(
+    struct window *window,
+    double scale,
+    struct window_video_snapshot **snapshots_out,
+    size_t *n_snapshots_out
+);
+
+void window_video_snapshots_free(struct window_video_snapshot *snapshots, size_t n_snapshots);
 
 #endif  // _FLUTTERPI_SRC_WINDOW_H
